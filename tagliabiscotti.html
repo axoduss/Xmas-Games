@@ -1,0 +1,1184 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>🍪 Taglia i Biscotti 2.0</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; min-height: 100vh; background: #12040a; color: #fff;
+      font-family: system-ui, sans-serif;
+      display: flex; align-items: center; justify-content: center;
+    }
+    #wrap { position: relative; width: min(100vw, 177.78vh); aspect-ratio: 16 / 9; }
+    canvas { width: 100%; height: 100%; display: block; border-radius: 12px; }
+    video { display: none; }
+    #overlay {
+      position: absolute; inset: 0; border-radius: 12px; padding: 20px;
+      display: flex; flex-direction: column; align-items: center; justify-content: center;
+      gap: 16px; text-align: center; background: rgba(20, 4, 8, 0.9);
+    }
+    #overlay h1 { margin: 0; font-size: clamp(26px, 5vw, 50px); }
+    #overlay p { margin: 0; max-width: 680px; line-height: 1.6; opacity: 0.9; }
+    #startBtn {
+      font-size: 22px; padding: 14px 34px; border: none; border-radius: 999px;
+      background: #2a9d8f; color: #fff; cursor: pointer; font-weight: bold;
+    }
+    #startBtn:disabled { opacity: 0.6; cursor: wait; }
+  </style>
+</head>
+<body>
+  <div id="wrap">
+    <canvas id="game" width="960" height="540"></canvas>
+    <div id="overlay">
+      <h1>🍪 Taglia i Biscotti 2.0 🎄</h1>
+      <p>
+        ☝️✌️ Usa <b>una o due mani</b>: ogni dito indice è una lama.<br>
+        ❄️ Il biscotto di ghiaccio <b>rallenta il tempo</b>, 🎁 il pacco regalo scatena la <b>frenesia</b>!<br>
+        ⚠️ Nella modalità Classica evita gli <b>ornamenti di vetro</b>. In quella Zen... rilassati 🧘
+      </p>
+      <button id="startBtn">▶ Avvia la webcam</button>
+      <p id="status"></p>
+    </div>
+  </div>
+  <video id="webcam" autoplay playsinline muted></video>
+
+  <script type="module">
+    import { HandLandmarker, FilesetResolver } from
+      "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@latest";
+
+    // ============ RIFERIMENTI DOM ============
+    const $ = id => document.getElementById(id);
+    const video = $("webcam");
+    const canvas = $("game");
+    const ctx = canvas.getContext("2d");
+    const overlay = $("overlay");
+    const startBtn = $("startBtn");
+    const statusEl = $("status");
+    const W = canvas.width, H = canvas.height;
+
+    // ============ CONFIGURAZIONE ============
+    const CONFIG = {
+      lives: 3,                 // vite iniziali (modalità Classica)
+      gravity: 0.18,            // gravità (px/frame²)
+      minSliceSpeed: 0.6,       // velocità minima del dito per tagliare (px/ms)
+      sliceRadiusBonus: 6,      // tolleranza extra sul raggio di collisione (px)
+      trailMs: 160,             // durata visiva della scia (ms)
+      maxGapMs: 120,            // gap massimo tra due rilevamenti per unire la scia
+      comboWindow: 280,         // ms tra un taglio e l'altro per continuare la combo
+      ornamentChanceStart: 0.12,
+      ornamentChanceEnd: 0.28,
+      numHands: 2,              // numero massimo di mani (lame)
+      freezeMs: 5000,           // durata del rallentamento
+      freezeFactor: 0.4,        // velocità degli oggetti durante il rallentamento
+      frenzyMs: 4000,           // durata della frenesia
+      frenzyInterval: 140       // ms tra un lancio e l'altro durante la frenesia
+    };
+
+    const MODES = {
+      classic: { name: "Classica", time: 60, ornaments: true,  lives: true  },
+      zen:     { name: "Zen",      time: 90, ornaments: false, lives: false }
+    };
+    const BEST_KEYS = { classic: "cookie-slicer-best", zen: "cookie-slicer-best-zen" };
+
+    // ============ HELPER DI DISEGNO ============
+    const S = 128; // dimensione sprite
+    const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+
+    function makeSprite(draw) {
+      const c = document.createElement("canvas");
+      c.width = c.height = S;
+      const g = c.getContext("2d");
+      g.translate(S / 2, S / 2);
+      draw(g);
+      return c;
+    }
+    function line(g, x1, y1, x2, y2) {
+      g.beginPath(); g.moveTo(x1, y1); g.lineTo(x2, y2); g.stroke();
+    }
+    function circle(g, x, y, r) {
+      g.beginPath(); g.arc(x, y, r, 0, Math.PI * 2); g.fill();
+    }
+    function zigzag(g, x1, y1, x2, y2) {
+      const a = Math.atan2(y2 - y1, x2 - x1);
+      g.save();
+      g.translate(x1 + (x2 - x1) * 0.78, y1 + (y2 - y1) * 0.78);
+      g.rotate(a);
+      g.beginPath();
+      for (let i = 0; i <= 4; i++) {
+        const px = i % 2 ? 3 : -3, py = -8 + i * 4;
+        i ? g.lineTo(px, py) : g.moveTo(px, py);
+      }
+      g.stroke();
+      g.restore();
+    }
+
+    // ============ SPRITE ============
+    const gingerSprite = makeSprite(g => {
+      const limbs = [
+        [-10, -6, -40, -16], [10, -6, 40, -16],
+        [-8, 22, -22, 48],   [8, 22, 22, 48]
+      ];
+      g.lineCap = "round"; g.lineJoin = "round";
+      g.strokeStyle = "#6b3512"; g.lineWidth = 28;
+      for (const l of limbs) line(g, ...l);
+      g.lineWidth = 40; line(g, 0, -12, 0, 22);
+      g.fillStyle = "#6b3512"; circle(g, 0, -34, 23);
+
+      g.strokeStyle = "#c27434"; g.lineWidth = 22;
+      for (const l of limbs) line(g, ...l);
+      g.lineWidth = 34; line(g, 0, -12, 0, 22);
+      g.fillStyle = "#c27434"; circle(g, 0, -34, 20);
+
+      g.strokeStyle = "#fff"; g.lineWidth = 3;
+      for (const l of limbs) zigzag(g, ...l);
+
+      g.fillStyle = "#2b1406";
+      circle(g, -7, -38, 3.2); circle(g, 7, -38, 3.2);
+      g.strokeStyle = "#fff"; g.lineWidth = 2.5;
+      g.beginPath(); g.arc(0, -33, 8, 0.2 * Math.PI, 0.8 * Math.PI); g.stroke();
+
+      g.fillStyle = "#e63946"; circle(g, 0, -4, 4.5);
+      g.fillStyle = "#2a9d8f"; circle(g, 0, 8, 4.5);
+      g.fillStyle = "#e63946"; circle(g, 0, 20, 4.5);
+    });
+
+    const caneSprite = makeSprite(g => {
+      g.translate(6, 2);
+      const path = () => {
+        g.beginPath();
+        g.moveTo(8, 46);
+        g.lineTo(8, -22);
+        g.arc(-10, -22, 18, 0, Math.PI, true);
+        g.lineTo(-28, -10);
+      };
+      g.lineCap = "round"; g.lineJoin = "round";
+      g.strokeStyle = "#9b1c22"; g.lineWidth = 22; path(); g.stroke();
+      g.strokeStyle = "#ffffff"; g.lineWidth = 17; path(); g.stroke();
+      g.strokeStyle = "#e63946"; g.lineCap = "butt";
+      g.setLineDash([9, 9]); path(); g.stroke();
+      g.setLineDash([]);
+      g.strokeStyle = "rgba(255,255,255,0.55)"; g.lineWidth = 4; g.lineCap = "round";
+      line(g, 4, 40, 4, -20);
+    });
+
+    const starSprite = makeSprite(g => {
+      const star = (R, r) => {
+        g.beginPath();
+        for (let i = 0; i < 10; i++) {
+          const a = -Math.PI / 2 + i * Math.PI / 5;
+          const rad = i % 2 ? r : R;
+          g.lineTo(Math.cos(a) * rad, Math.sin(a) * rad);
+        }
+        g.closePath();
+      };
+      g.translate(0, 4);
+      g.shadowColor = "#ffe066"; g.shadowBlur = 16;
+      g.fillStyle = "#9c6a12"; star(48, 23); g.fill();
+      g.shadowBlur = 0;
+      const gr = g.createLinearGradient(0, -44, 0, 40);
+      gr.addColorStop(0, "#fff1a8");
+      gr.addColorStop(1, "#e0a030");
+      g.fillStyle = gr; star(43, 20); g.fill();
+      g.strokeStyle = "#fff"; g.lineWidth = 2.5;
+      g.setLineDash([5, 4]); star(32, 15); g.stroke(); g.setLineDash([]);
+    });
+
+    // ❄️ Biscotto di ghiaccio (rallentamento)
+    const freezeSprite = makeSprite(g => {
+      g.shadowColor = "#9be7ff"; g.shadowBlur = 18;
+      g.fillStyle = "#5fa8d3"; circle(g, 0, 0, 44);
+      g.shadowBlur = 0;
+      const gr = g.createRadialGradient(-12, -12, 4, 0, 0, 42);
+      gr.addColorStop(0, "#e0f7ff");
+      gr.addColorStop(1, "#7cc6ee");
+      g.fillStyle = gr; circle(g, 0, 0, 40);
+      g.strokeStyle = "#ffffff"; g.lineWidth = 4; g.lineCap = "round";
+      for (let i = 0; i < 6; i++) {
+        const a = i * Math.PI / 3, cx = Math.cos(a), sy = Math.sin(a);
+        line(g, 0, 0, cx * 30, sy * 30);
+        const bx = cx * 18, by = sy * 18;
+        line(g, bx, by, bx + Math.cos(a + 0.6) * 9, by + Math.sin(a + 0.6) * 9);
+        line(g, bx, by, bx + Math.cos(a - 0.6) * 9, by + Math.sin(a - 0.6) * 9);
+      }
+    });
+
+    // 🎁 Pacco regalo (frenesia)
+    const giftSprite = makeSprite(g => {
+      g.translate(0, 8);
+      g.fillStyle = "#8a1520"; g.fillRect(-40, -30, 80, 66);
+      g.fillStyle = "#e63946"; g.fillRect(-37, -27, 74, 60);
+      g.fillStyle = "#b51f2e"; g.fillRect(-44, -40, 88, 18);
+      g.fillStyle = "#e85a66"; g.fillRect(-42, -38, 84, 14);
+      g.fillStyle = "#ffd166"; g.fillRect(-7, -40, 14, 76);
+      g.beginPath(); g.ellipse(-14, -46, 14, 8, -0.5, 0, Math.PI * 2); g.fill();
+      g.beginPath(); g.ellipse(14, -46, 14, 8, 0.5, 0, Math.PI * 2); g.fill();
+      g.fillStyle = "#e0a030"; circle(g, 0, -43, 6);
+    });
+
+    function makeOrnament(base, light, dark) {
+      return makeSprite(g => {
+        g.strokeStyle = "#d9b44a"; g.lineWidth = 3;
+        g.beginPath(); g.arc(0, -46, 6, 0, Math.PI * 2); g.stroke();
+        g.fillStyle = "#d9b44a"; g.fillRect(-11, -42, 22, 12);
+        g.fillStyle = "#a8832a";
+        for (let x = -8; x < 11; x += 5) g.fillRect(x, -42, 2, 12);
+
+        const gr = g.createRadialGradient(-14, -6, 4, 0, 6, 42);
+        gr.addColorStop(0, light);
+        gr.addColorStop(0.5, base);
+        gr.addColorStop(1, dark);
+        g.fillStyle = gr; circle(g, 0, 6, 38);
+
+        g.strokeStyle = "rgba(255,230,150,0.9)"; g.lineWidth = 3;
+        g.beginPath();
+        for (let i = 0; i <= 12; i++) {
+          const x = -36 + i * 6, y = 6 + (i % 2 ? -5 : 5);
+          i ? g.lineTo(x, y) : g.moveTo(x, y);
+        }
+        g.stroke();
+
+        g.fillStyle = "rgba(255,255,255,0.6)";
+        g.beginPath(); g.ellipse(-14, -10, 7, 12, -0.5, 0, Math.PI * 2); g.fill();
+      });
+    }
+
+    const ORNAMENT_VARIANTS = [
+      { base: "#1e6fd9", light: "#9cc8ff", dark: "#0b2d66" },
+      { base: "#7b2cbf", light: "#d7b3ff", dark: "#2e0b52" },
+      { base: "#8d99ae", light: "#ffffff", dark: "#3d4555" }
+    ].map(v => ({ ...v, sprite: makeOrnament(v.base, v.light, v.dark) }));
+
+    // ============ TIPI DI OGGETTI ============
+    const COOKIES = [
+      { name: "ginger", sprite: gingerSprite, r: 46, points: 10, weight: 55,
+        crumbs: ["#c27434", "#6b3512", "#ffffff"] },
+      { name: "cane", sprite: caneSprite, r: 42, points: 15, weight: 35,
+        crumbs: ["#ffffff", "#e63946"] },
+      { name: "star", sprite: starSprite, r: 44, points: 30, weight: 7, golden: true,
+        crumbs: ["#ffe066", "#fff3b0", "#ffffff"] },
+      { name: "freeze", sprite: freezeSprite, r: 44, points: 5, weight: 4, power: "freeze",
+        crumbs: ["#e0f7ff", "#7cc6ee", "#ffffff"] },
+      { name: "gift", sprite: giftSprite, r: 46, points: 5, weight: 4, power: "frenzy",
+        crumbs: ["#e63946", "#ffd166", "#ffffff"] }
+    ];
+    const ORNAMENT = { name: "ornament", r: 40, bad: true };
+
+    function pickCookie(allowPower = true) {
+      const pool = COOKIES.filter(c => allowPower || !c.power);
+      const total = pool.reduce((s, c) => s + c.weight, 0);
+      let r = Math.random() * total;
+      for (const c of pool) if ((r -= c.weight) < 0) return c;
+      return pool[0];
+    }
+
+    // ============ SFONDO ============
+    const wireY = x => 10 + 24 * Math.sin(Math.PI * ((x % 240) / 240));
+    const bulbs = Array.from({ length: 19 }, (_, i) => {
+      const x = 25 + i * (W - 50) / 18;
+      return {
+        x, y: wireY(x) + 7, ph: i * 1.7,
+        color: ["#ff4d4d", "#ffd166", "#06d6a0", "#4cc9f0", "#f72585"][i % 5]
+      };
+    });
+
+    const bg = document.createElement("canvas");
+    bg.width = W; bg.height = H;
+    (function paintBackground() {
+      const b = bg.getContext("2d");
+      const g = b.createLinearGradient(0, 0, 0, H);
+      g.addColorStop(0, "#4a0f16");
+      g.addColorStop(1, "#1c0508");
+      b.fillStyle = g;
+      b.fillRect(0, 0, W, H);
+
+      b.fillStyle = "#fff";
+      b.globalAlpha = 0.05;
+      b.font = "30px serif";
+      for (let i = 0; i < 40; i++) b.fillText("❄", Math.random() * W, 60 + Math.random() * (H - 120));
+      b.globalAlpha = 1;
+
+      b.strokeStyle = "#1d3b1d"; b.lineWidth = 2;
+      b.beginPath();
+      for (let x = 0; x <= W; x += 4) x ? b.lineTo(x, wireY(x)) : b.moveTo(x, wireY(x));
+      b.stroke();
+
+      const wood = b.createLinearGradient(0, H - 36, 0, H);
+      wood.addColorStop(0, "#7a4a28");
+      wood.addColorStop(1, "#4a2a15");
+      b.fillStyle = wood;
+      b.fillRect(0, H - 36, W, 36);
+      b.fillStyle = "rgba(255,255,255,0.15)";
+      b.fillRect(0, H - 36, W, 3);
+      b.strokeStyle = "rgba(0,0,0,0.25)"; b.lineWidth = 2;
+      for (let x = 160; x < W; x += 160) line(b, x, H - 33, x, H);
+    })();
+
+    // ============ AUDIO (sintetizzato) ============
+    let actx = null, noiseBuf = null;
+
+    function initAudio() {
+      actx = new (window.AudioContext || window.webkitAudioContext)();
+      noiseBuf = actx.createBuffer(1, actx.sampleRate * 0.5, actx.sampleRate);
+      const d = noiseBuf.getChannelData(0);
+      for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+    }
+
+    function noise(dur, f0, f1, vol, delay = 0) {
+      const t = actx.currentTime + delay;
+      const src = actx.createBufferSource(); src.buffer = noiseBuf;
+      const filter = actx.createBiquadFilter();
+      filter.type = "bandpass"; filter.Q.value = 1.2;
+      filter.frequency.setValueAtTime(f0, t);
+      filter.frequency.exponentialRampToValueAtTime(f1, t + dur);
+      const gain = actx.createGain();
+      gain.gain.setValueAtTime(vol, t);
+      gain.gain.exponentialRampToValueAtTime(0.001, t + dur);
+      src.connect(filter).connect(gain).connect(actx.destination);
+      src.start(t); src.stop(t + dur);
+    }
+
+    function tone(type, f0, f1, dur, vol, delay = 0) {
+      const t = actx.currentTime + delay;
+      const osc = actx.createOscillator(); osc.type = type;
+      osc.frequency.setValueAtTime(f0, t);
+      osc.frequency.exponentialRampToValueAtTime(f1, t + dur);
+      const gain = actx.createGain();
+      gain.gain.setValueAtTime(vol, t);
+      gain.gain.exponentialRampToValueAtTime(0.001, t + dur);
+      osc.connect(gain).connect(actx.destination);
+      osc.start(t); osc.stop(t + dur);
+    }
+
+    function sfx(name) {
+      if (!actx) return;
+      switch (name) {
+        case "slice":
+          noise(0.16, 2500, 900, 0.22);
+          break;
+        case "crunch":
+          noise(0.07, 1200, 500, 0.5);
+          noise(0.06, 900, 400, 0.4, 0.05);
+          noise(0.05, 700, 300, 0.3, 0.1);
+          break;
+        case "glass":
+          noise(0.35, 7000, 3000, 0.25);
+          for (let i = 0; i < 5; i++) {
+            tone("sine", 2000 + Math.random() * 3000, 1500 + Math.random() * 2000, 0.4, 0.06, i * 0.03);
+          }
+          tone("sawtooth", 180, 60, 0.3, 0.08);
+          break;
+        case "combo":
+          [523, 659, 784, 1047].forEach((fr, i) => tone("triangle", fr, fr, 0.15, 0.15, i * 0.07));
+          break;
+        case "golden":
+          tone("sine", 1319, 1319, 0.5, 0.15);
+          tone("sine", 1976, 1976, 0.5, 0.1, 0.08);
+          break;
+        case "freeze":
+          noise(0.6, 6000, 1500, 0.08);
+          for (let i = 0; i < 6; i++) {
+            tone("sine", 2600 - i * 250, 2400 - i * 250, 0.3, 0.07, i * 0.06);
+          }
+          break;
+        case "frenzy":
+          [392, 523, 659, 784, 1047].forEach((fr, i) => tone("square", fr, fr, 0.12, 0.06, i * 0.06));
+          break;
+        case "toss":
+          noise(0.2, 250, 600, 0.06);
+          break;
+        case "end":
+          tone("triangle", 660, 330, 0.6, 0.2);
+          break;
+      }
+    }
+
+    // ============ STATO DI GIOCO ============
+    const game = {
+      state: "menu",            // menu | playing | over
+      mode: "classic",          // classic | zen
+      score: 0,
+      lives: CONFIG.lives,
+      timeLeft: MODES.classic.time,
+      bests: {
+        classic: Number(localStorage.getItem(BEST_KEYS.classic)) || 0,
+        zen: Number(localStorage.getItem(BEST_KEYS.zen)) || 0
+      },
+      newRecord: false,
+      endReason: "",
+      canStartAt: 0,
+      retrySpawned: true,
+      comboCount: 0, comboTimer: 0, comboX: 0, comboY: 0,
+      bestCombo: 0, sliced: 0, missed: 0,
+      freezeUntil: 0, frenzyUntil: 0, frenzyTimer: 0,
+      shake: 0, flash: 0
+    };
+
+    // Una "lama" per ogni mano rilevata
+    const BLADE_COLORS = [
+      { glow: "#8fd3ff", core: "#ffffff" },  // azzurra
+      { glow: "#ff9ecb", core: "#fff0f6" }   // rosa
+    ];
+    const blades = new Map();
+
+    function getBlade(key) {
+      if (!blades.has(key)) {
+        blades.set(key, {
+          key, last: null, trail: [], speed: 0, visible: false, landmarks: null,
+          color: BLADE_COLORS[blades.size % BLADE_COLORS.length]
+        });
+      }
+      return blades.get(key);
+    }
+
+    let handLandmarker;
+    let objects = [];
+    let pieces = [];
+    let particles = [];
+    let slashes = [];
+    let texts = [];
+    let queue = [];
+    let spawnTimer = 0;
+    let lastVideoTime = -1;
+    let lastTime = 0;
+
+    // ============ GEOMETRIA ============
+    function segmentHitsCircle(ax, ay, bx, by, cx, cy, r) {
+      const dx = bx - ax, dy = by - ay;
+      const len2 = dx * dx + dy * dy;
+      let t = len2 > 0 ? ((cx - ax) * dx + (cy - ay) * dy) / len2 : 0;
+      t = clamp(t, 0, 1);
+      const px = ax + t * dx, py = ay + t * dy;
+      return (cx - px) ** 2 + (cy - py) ** 2 <= r * r;
+    }
+
+    // ============ EFFETTI ============
+    function addText(text, x, y, color = "#fff", size = 24) {
+      texts.push({ text, x, y, color, size, life: 1 });
+    }
+
+    function crumbs(x, y, colors, n) {
+      for (let i = 0; i < n; i++) {
+        particles.push({
+          x, y,
+          vx: (Math.random() - 0.5) * 9,
+          vy: (Math.random() - 0.7) * 8,
+          size: 2 + Math.random() * 3.5,
+          color: colors[i % colors.length],
+          life: 1, g: 0.3
+        });
+      }
+    }
+
+    function sparkles(x, y, color = "#fff3b0") {
+      for (let i = 0; i < 16; i++) {
+        const a = Math.random() * Math.PI * 2, s = 2 + Math.random() * 5;
+        particles.push({
+          x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s,
+          size: 2 + Math.random() * 2, color, life: 1, g: 0.05
+        });
+      }
+    }
+
+    function shatter(o) {
+      for (let i = 0; i < 24; i++) {
+        particles.push({
+          x: o.x + (Math.random() - 0.5) * 30,
+          y: o.y + (Math.random() - 0.5) * 30,
+          vx: (Math.random() - 0.5) * 13,
+          vy: (Math.random() - 0.7) * 11,
+          size: 4 + Math.random() * 8,
+          color: i % 3 ? o.color : "#e8f4ff",
+          life: 1, g: 0.35, shard: true,
+          rot: Math.random() * Math.PI * 2,
+          spin: (Math.random() - 0.5) * 0.4
+        });
+      }
+    }
+
+    function spawnHalves(o, ang) {
+      const nx = -Math.sin(ang), ny = Math.cos(ang);
+      for (const side of [-1, 1]) {
+        pieces.push({
+          sprite: o.sprite, scale: o.scale,
+          x: o.x, y: o.y,
+          vx: o.vx + nx * side * 2.2 + Math.cos(ang) * 1.2,
+          vy: o.vy * 0.4 + ny * side * 2.2 - 1.5,
+          rot: o.rot,
+          spin: o.spin + side * 0.06,
+          cut: ang - o.rot,
+          side
+        });
+      }
+    }
+
+    // ============ RILEVAMENTO MANI ============
+    function processHand(now) {
+      if (video.currentTime === lastVideoTime) return;
+      lastVideoTime = video.currentTime;
+
+      const res = handLandmarker.detectForVideo(video, now);
+      const handed = res.handedness || res.handednesses || [];
+
+      for (const b of blades.values()) { b.visible = false; b.landmarks = null; }
+
+      const used = new Set();
+      res.landmarks.forEach((lm, i) => {
+        // La chiave "Left"/"Right" mantiene la stessa scia per la stessa mano
+        let key = handed[i]?.[0]?.categoryName || `hand${i}`;
+        if (used.has(key)) key += i; // due mani classificate uguali
+        used.add(key);
+
+        const blade = getBlade(key);
+        const p = { x: (1 - lm[8].x) * W, y: lm[8].y * H, t: now };
+        blade.visible = true;
+        blade.landmarks = lm;
+
+        const prev = blade.last;
+        if (prev && now - prev.t <= CONFIG.maxGapMs) {
+          const dt = Math.max(1, now - prev.t);
+          blade.speed = Math.hypot(p.x - prev.x, p.y - prev.y) / dt;
+          if (blade.speed >= CONFIG.minSliceSpeed) checkSlice(prev, p, now);
+        } else {
+          blade.trail = [];
+          blade.speed = 0;
+        }
+
+        blade.trail.push(p);
+        blade.last = p;
+      });
+    }
+
+    function checkSlice(a, b, now) {
+      const ang = Math.atan2(b.y - a.y, b.x - a.x);
+      for (const o of objects) {
+        if (o.sliced) continue;
+        if (game.state !== "playing" && !o.menu) continue;
+        if (segmentHitsCircle(a.x, a.y, b.x, b.y, o.x, o.y, o.r + CONFIG.sliceRadiusBonus)) {
+          sliceObject(o, ang, now);
+          if (o.menu) return;
+        }
+      }
+    }
+
+    function sliceObject(o, ang, now) {
+      o.sliced = true;
+      slashes.push({ x: o.x, y: o.y, ang, len: o.r * 2.6, life: 1 });
+
+      // Biscotto di scelta modalità
+      if (o.menu) {
+        spawnHalves(o, ang);
+        crumbs(o.x, o.y, o.type.crumbs, 20);
+        sfx("slice"); sfx("crunch");
+        startGame(o.mode);
+        return;
+      }
+
+      // Ornamento di vetro
+      if (o.type.bad) {
+        shatter(o);
+        sfx("glass");
+        game.lives--;
+        game.shake = 16;
+        game.flash = 0.55;
+        game.comboCount = 0;
+        game.comboTimer = 0;
+        addText("💥 Ornamento rotto!", clamp(o.x, 130, W - 130), o.y - 50, "#ff6b6b", 26);
+        if (game.lives <= 0) endGame(now, "lives");
+        return;
+      }
+
+      // Biscotto
+      spawnHalves(o, ang);
+      crumbs(o.x, o.y, o.type.crumbs, 14);
+      sfx("slice"); sfx("crunch");
+      game.score += o.type.points;
+      game.sliced++;
+
+      const tx = clamp(o.x, 150, W - 150);
+      if (o.type.golden) {
+        sparkles(o.x, o.y);
+        sfx("golden");
+        addText(`⭐ Biscotto d'oro! +${o.type.points}`, tx, o.y - 45, "#ffe066", 26);
+      } else if (o.type.power === "freeze") {
+        game.freezeUntil = now + CONFIG.freezeMs;
+        sparkles(o.x, o.y, "#e0f7ff");
+        sfx("freeze");
+        addText("❄️ Rallentamento!", tx, o.y - 45, "#9be7ff", 28);
+      } else if (o.type.power === "frenzy") {
+        game.frenzyUntil = now + CONFIG.frenzyMs;
+        game.frenzyTimer = 0;
+        sparkles(o.x, o.y, "#ffd166");
+        sfx("frenzy");
+        addText("🎁 Frenesia di biscotti!", tx, o.y - 45, "#ffd166", 28);
+      } else {
+        addText(`+${o.type.points}`, o.x, o.y - 40, "#ffffff", 24);
+      }
+
+      game.comboCount++;
+      game.comboTimer = CONFIG.comboWindow;
+      game.comboX = o.x;
+      game.comboY = o.y;
+    }
+
+    // ============ LOGICA DI GIOCO ============
+    function spawnMenuCookies() {
+      const scale = 1.3, y = 380;
+      const options = [
+        { mode: "classic", type: COOKIES[0], x: W * 0.33, label: "⚔️ Classica" },
+        { mode: "zen",     type: COOKIES[2], x: W * 0.67, label: "🧘 Zen" }
+      ];
+      for (const opt of options) {
+        objects.push({
+          type: opt.type, sprite: opt.type.sprite,
+          x: opt.x, y, baseY: y,
+          vx: 0, vy: 0, rot: 0, spin: 0,
+          scale, r: opt.type.r * scale,
+          menu: true, mode: opt.mode, label: opt.label
+        });
+      }
+    }
+
+    function startGame(mode) {
+      // L'altro biscotto del menu si sbriciola
+      for (const m of objects) if (m.menu && !m.sliced) crumbs(m.x, m.y, m.type.crumbs, 12);
+
+      Object.assign(game, {
+        state: "playing", mode, score: 0, lives: CONFIG.lives,
+        timeLeft: MODES[mode].time, newRecord: false,
+        comboCount: 0, comboTimer: 0, bestCombo: 0,
+        sliced: 0, missed: 0,
+        freezeUntil: 0, frenzyUntil: 0, frenzyTimer: 0
+      });
+      objects = [];
+      queue = [];
+      spawnTimer = 900;
+    }
+
+    function finishCombo() {
+      const n = game.comboCount;
+      if (n >= 3 && game.state === "playing") {
+        const bonus = n * 5;
+        game.score += bonus;
+        addText(`🔥 Combo x${n}! +${bonus}`, clamp(game.comboX, 140, W - 140), game.comboY - 70, "#7CFFB2", 32);
+        sfx("combo");
+      }
+      game.bestCombo = Math.max(game.bestCombo, n);
+      game.comboCount = 0;
+      game.comboTimer = 0;
+    }
+
+    function endGame(now, reason) {
+      finishCombo();
+      game.state = "over";
+      game.endReason = reason;
+      game.canStartAt = now + 1800;
+      game.retrySpawned = false;
+      game.freezeUntil = 0;
+      game.frenzyUntil = 0;
+      queue = [];
+      if (game.score > game.bests[game.mode]) {
+        game.bests[game.mode] = game.score;
+        game.newRecord = true;
+        localStorage.setItem(BEST_KEYS[game.mode], game.score);
+      }
+      sfx("end");
+    }
+
+    function spawnWave(progress, now) {
+      const count = 1 + Math.floor(Math.random() * (1 + progress * 3));
+      const chance = MODES[game.mode].ornaments
+        ? CONFIG.ornamentChanceStart + (CONFIG.ornamentChanceEnd - CONFIG.ornamentChanceStart) * progress
+        : 0;
+      for (let i = 0; i < count; i++) {
+        queue.push({ at: now + i * 180, bad: Math.random() < chance });
+      }
+    }
+
+    function launch(bad, allowPower = true, silent = false) {
+      const type = bad ? ORNAMENT : pickCookie(allowPower);
+      const variant = bad ? ORNAMENT_VARIANTS[Math.floor(Math.random() * ORNAMENT_VARIANTS.length)] : null;
+      const scale = 0.95;
+      const x = 110 + Math.random() * (W - 220);
+      const startY = H + 60;
+      const apex = 70 + Math.random() * 160;
+      const vy = -Math.sqrt(2 * CONFIG.gravity * (startY - apex));
+      const flight = -2 * vy / CONFIG.gravity;
+      const tx = W * 0.2 + Math.random() * W * 0.6;
+
+      objects.push({
+        type,
+        sprite: bad ? variant.sprite : type.sprite,
+        color: bad ? variant.base : null,
+        x, y: startY,
+        vx: (tx - x) / flight, vy,
+        rot: Math.random() * Math.PI * 2,
+        spin: (Math.random() - 0.5) * 0.08,
+        scale, r: type.r * scale,
+        menu: false
+      });
+      if (!silent) sfx("toss");
+    }
+
+    function update(dtMs, f, now) {
+      for (const b of blades.values()) b.trail = b.trail.filter(p => now - p.t < CONFIG.trailMs);
+
+      // Rallentamento: si scala il passo temporale solo per gli oggetti di gioco
+      const freezing = now < game.freezeUntil;
+      const frenzy = now < game.frenzyUntil;
+      const slow = freezing ? CONFIG.freezeFactor : 1;
+      const fo = f * slow;
+
+      if (game.state === "playing") {
+        game.timeLeft -= dtMs / 1000;
+        if (game.timeLeft <= 0) {
+          game.timeLeft = 0;
+          endGame(now, "time");
+        }
+      }
+      if (game.state === "playing") {
+        const progress = 1 - game.timeLeft / MODES[game.mode].time;
+        if (frenzy) {
+          // Frenesia: raffica di soli biscotti, niente ornamenti né power-up
+          game.frenzyTimer -= dtMs;
+          if (game.frenzyTimer <= 0) {
+            launch(false, false, true);
+            game.frenzyTimer = CONFIG.frenzyInterval;
+          }
+        } else {
+          spawnTimer -= dtMs * slow;
+          if (spawnTimer <= 0) {
+            spawnWave(progress, now);
+            spawnTimer = 1800 - progress * 800 + Math.random() * 400;
+          }
+        }
+        while (queue.length && queue[0].at <= now) launch(queue.shift().bad);
+      }
+      if (game.state === "over" && !game.retrySpawned && now > game.canStartAt) {
+        spawnMenuCookies();
+        game.retrySpawned = true;
+      }
+
+      if (game.comboTimer > 0) {
+        game.comboTimer -= dtMs;
+        if (game.comboTimer <= 0) finishCombo();
+      }
+
+      // Oggetti
+      for (const o of objects) {
+        if (o.menu) {
+          o.y = o.baseY + Math.sin(now * 0.003 + o.x) * 10;
+          o.rot = Math.sin(now * 0.002 + o.x) * 0.15;
+          continue;
+        }
+        o.vy += CONFIG.gravity * fo;
+        o.x += o.vx * fo;
+        o.y += o.vy * fo;
+        o.rot += o.spin * fo;
+
+        if (o.vy > 0 && o.y > H + 80) {
+          o.dead = true;
+          if (game.state === "playing" && !o.type.bad) {
+            game.missed++;
+            addText("Mancato! 😢", clamp(o.x, 80, W - 80), H - 70, "#ffb3b3", 20);
+          }
+        }
+      }
+      objects = objects.filter(o => !o.dead && !o.sliced);
+
+      // Metà tagliate
+      for (const p of pieces) {
+        p.vy += CONFIG.gravity * 1.4 * fo;
+        p.x += p.vx * fo;
+        p.y += p.vy * fo;
+        p.rot += p.spin * fo;
+      }
+      pieces = pieces.filter(p => p.y < H + 120);
+
+      // Particelle
+      for (const p of particles) {
+        p.vy += p.g * f;
+        p.x += p.vx * f;
+        p.y += p.vy * f;
+        if (p.shard) p.rot += p.spin * f;
+        p.life -= dtMs / 800;
+      }
+      particles = particles.filter(p => p.life > 0);
+
+      for (const s of slashes) s.life -= dtMs / 250;
+      slashes = slashes.filter(s => s.life > 0);
+
+      for (const t of texts) {
+        t.y -= 0.8 * f;
+        t.life -= dtMs / 1000;
+      }
+      texts = texts.filter(t => t.life > 0);
+
+      game.shake *= Math.pow(0.88, f);
+      game.flash = Math.max(0, game.flash - dtMs / 400);
+    }
+
+    // ============ RENDERING ============
+    function drawLights(now) {
+      for (const b of bulbs) {
+        const tw = 0.6 + 0.4 * Math.sin(now * 0.004 + b.ph);
+        ctx.globalAlpha = 0.25 * tw;
+        ctx.fillStyle = b.color;
+        ctx.beginPath(); ctx.arc(b.x, b.y, 13, 0, Math.PI * 2); ctx.fill();
+        ctx.globalAlpha = 0.5 + 0.5 * tw;
+        ctx.beginPath(); ctx.ellipse(b.x, b.y, 5, 7, 0, 0, Math.PI * 2); ctx.fill();
+      }
+      ctx.globalAlpha = 1;
+    }
+
+    function drawObjects() {
+      for (const o of objects) {
+        const L = S * o.scale;
+        ctx.save();
+        ctx.translate(o.x, o.y);
+        ctx.rotate(o.rot);
+        ctx.drawImage(o.sprite, -L / 2, -L / 2, L, L);
+        ctx.restore();
+
+        if (o.menu) {
+          ctx.save();
+          ctx.textAlign = "center";
+          ctx.shadowColor = "rgba(0,0,0,0.8)";
+          ctx.shadowBlur = 6;
+          ctx.font = "bold 24px system-ui";
+          ctx.fillStyle = "#7CFFB2";
+          ctx.fillText(o.label, o.x, o.baseY + o.r + 24);
+          ctx.font = "bold 18px system-ui";
+          ctx.fillStyle = "#ffe066";
+          ctx.fillText(`🏆 ${game.bests[o.mode]}`, o.x, o.baseY + o.r + 50);
+          ctx.restore();
+        }
+      }
+    }
+
+    function drawPieces() {
+      for (const p of pieces) {
+        const L = S * p.scale;
+        ctx.save();
+        ctx.translate(p.x, p.y);
+        ctx.rotate(p.rot);
+        ctx.rotate(p.cut);
+        ctx.beginPath();
+        if (p.side > 0) ctx.rect(-L, 0, 2 * L, L);
+        else ctx.rect(-L, -L, 2 * L, L);
+        ctx.clip();
+        ctx.rotate(-p.cut);
+        ctx.drawImage(p.sprite, -L / 2, -L / 2, L, L);
+        ctx.restore();
+      }
+    }
+
+    function drawParticles() {
+      for (const p of particles) {
+        ctx.globalAlpha = Math.max(0, p.life);
+        ctx.fillStyle = p.color;
+        if (p.shard) {
+          ctx.save();
+          ctx.translate(p.x, p.y);
+          ctx.rotate(p.rot);
+          ctx.beginPath();
+          ctx.moveTo(0, -p.size);
+          ctx.lineTo(p.size * 0.6, p.size * 0.7);
+          ctx.lineTo(-p.size * 0.5, p.size * 0.4);
+          ctx.closePath();
+          ctx.fill();
+          ctx.restore();
+        } else {
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+      ctx.globalAlpha = 1;
+    }
+
+    function drawSlashes() {
+      ctx.save();
+      ctx.lineCap = "round";
+      ctx.strokeStyle = "#ffffff";
+      for (const s of slashes) {
+        const half = (s.len / 2) * (0.5 + s.life * 0.5);
+        const dx = Math.cos(s.ang) * half, dy = Math.sin(s.ang) * half;
+        ctx.globalAlpha = s.life;
+        ctx.lineWidth = 5 * s.life;
+        line(ctx, s.x - dx, s.y - dy, s.x + dx, s.y + dy);
+      }
+      ctx.restore();
+    }
+
+    function drawTrails(now) {
+      ctx.save();
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      for (const blade of blades.values()) {
+        const trail = blade.trail;
+        if (trail.length < 2) continue;
+        for (let pass = 0; pass < 2; pass++) {
+          for (let i = 1; i < trail.length; i++) {
+            const a = trail[i - 1], b = trail[i];
+            const k = i / (trail.length - 1);
+            const fade = Math.max(0, 1 - (now - b.t) / CONFIG.trailMs);
+            ctx.globalAlpha = fade * (pass ? 1 : 0.35);
+            ctx.strokeStyle = pass ? blade.color.core : blade.color.glow;
+            ctx.lineWidth = pass ? 2 + 6 * k : 8 + 14 * k;
+            line(ctx, a.x, a.y, b.x, b.y);
+          }
+        }
+      }
+      ctx.restore();
+    }
+
+    function drawCursors() {
+      const visible = [...blades.values()].filter(b => b.visible && b.last);
+      if (!visible.length) {
+        ctx.save();
+        ctx.textAlign = "center";
+        ctx.font = "bold 22px system-ui";
+        ctx.fillStyle = "rgba(255,255,255,0.85)";
+        ctx.fillText("👋 Mostra una o due mani alla webcam", W / 2, 125);
+        ctx.restore();
+        return;
+      }
+      ctx.save();
+      for (const blade of visible) {
+        const p = blade.last;
+        const active = blade.speed >= CONFIG.minSliceSpeed;
+        ctx.globalAlpha = active ? 0.45 : 0.2;
+        ctx.fillStyle = active ? blade.color.glow : "#ffffff";
+        ctx.beginPath(); ctx.arc(p.x, p.y, 16, 0, Math.PI * 2); ctx.fill();
+        ctx.globalAlpha = active ? 1 : 0.8;
+        ctx.fillStyle = "#ffffff";
+        ctx.beginPath(); ctx.arc(p.x, p.y, 6, 0, Math.PI * 2); ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    function drawTexts() {
+      ctx.save();
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.shadowColor = "rgba(0,0,0,0.8)";
+      ctx.shadowBlur = 6;
+      for (const t of texts) {
+        ctx.globalAlpha = Math.max(0, t.life);
+        ctx.font = `bold ${t.size}px system-ui`;
+        ctx.fillStyle = t.color;
+        ctx.fillText(t.text, t.x, t.y);
+      }
+      ctx.restore();
+    }
+
+    function drawHUD(now) {
+      ctx.save();
+      ctx.textBaseline = "top";
+      ctx.shadowColor = "rgba(0,0,0,0.8)";
+      ctx.shadowBlur = 6;
+      ctx.fillStyle = "#fff";
+
+      ctx.textAlign = "left";
+      ctx.font = "bold 28px system-ui";
+      ctx.fillText(`🍪 ${game.score}`, 20, 48);
+
+      if (game.state !== "menu") {
+        ctx.font = "bold 18px system-ui";
+        ctx.fillText(`🏆 ${game.bests[game.mode]}`, 22, 84);
+
+        ctx.textAlign = "center";
+        ctx.font = "bold 30px system-ui";
+        ctx.fillStyle = game.state === "playing" && game.timeLeft <= 10 ? "#ff6b6b" : "#fff";
+        ctx.fillText(`⏱️ ${Math.ceil(game.timeLeft)}`, W / 2, 46);
+
+        ctx.textAlign = "right";
+        ctx.fillStyle = "#fff";
+        if (MODES[game.mode].lives) {
+          ctx.font = "26px serif";
+          const lives = Math.max(0, game.lives);
+          ctx.fillText("❤️".repeat(lives) + "🖤".repeat(CONFIG.lives - lives), W - 20, 48);
+        } else {
+          ctx.font = "bold 24px system-ui";
+          ctx.fillText("🧘 Zen", W - 20, 50);
+        }
+
+        // Barre dei power-up attivi
+        let barY = 88;
+        const bar = (icon, frac, color) => {
+          ctx.textAlign = "right";
+          ctx.font = "20px serif";
+          ctx.fillStyle = "#fff";
+          ctx.fillText(icon, W / 2 - 64, barY - 5);
+          ctx.fillStyle = "rgba(255,255,255,0.2)";
+          ctx.fillRect(W / 2 - 58, barY, 116, 10);
+          ctx.fillStyle = color;
+          ctx.fillRect(W / 2 - 58, barY, 116 * clamp(frac, 0, 1), 10);
+          barY += 24;
+        };
+        if (now < game.freezeUntil) bar("❄️", (game.freezeUntil - now) / CONFIG.freezeMs, "#9be7ff");
+        if (now < game.frenzyUntil) bar("🎁", (game.frenzyUntil - now) / CONFIG.frenzyMs, "#ffd166");
+      }
+      ctx.restore();
+    }
+
+    function drawThumbnail() {
+      const tw = 192, th = 108, tx = W - tw - 12, ty = H - th - 12;
+      ctx.save();
+      ctx.globalAlpha = 0.85;
+      ctx.translate(tx + tw, ty);
+      ctx.scale(-1, 1);
+      ctx.drawImage(video, 0, 0, tw, th);
+      ctx.restore();
+
+      for (const blade of blades.values()) {
+        if (!blade.landmarks) continue;
+        blade.landmarks.forEach((p, i) => {
+          const s = i === 8 ? 8 : 4; // punta dell'indice evidenziata
+          ctx.fillStyle = i === 8 ? "#ff6b6b" : blade.color.glow;
+          ctx.fillRect(tx + (1 - p.x) * tw - s / 2, ty + p.y * th - s / 2, s, s);
+        });
+      }
+      ctx.strokeStyle = "rgba(255,255,255,0.6)";
+      ctx.lineWidth = 2;
+      ctx.strokeRect(tx, ty, tw, th);
+    }
+
+    function drawVignette(rgb, alpha) {
+      const vg = ctx.createRadialGradient(W / 2, H / 2, H * 0.3, W / 2, H / 2, W * 0.65);
+      vg.addColorStop(0, `rgba(${rgb}, 0)`);
+      vg.addColorStop(1, `rgba(${rgb}, ${alpha})`);
+      ctx.fillStyle = vg;
+      ctx.fillRect(0, 0, W, H);
+    }
+
+    function drawPanel(lines, top) {
+      const pw = 640, lh = 40, ph = 40 + lines.length * lh;
+      const px = (W - pw) / 2;
+
+      ctx.save();
+      ctx.fillStyle = "rgba(20, 4, 8, 0.78)";
+      ctx.fillRect(px, top, pw, ph);
+      ctx.strokeStyle = "rgba(255,255,255,0.3)";
+      ctx.strokeRect(px, top, pw, ph);
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      lines.forEach((l, i) => {
+        ctx.font = l.font || "22px system-ui";
+        ctx.fillStyle = l.color || "#fff";
+        ctx.fillText(l.text, W / 2, top + 40 + i * lh);
+      });
+      ctx.restore();
+    }
+
+    function render(now) {
+      ctx.save();
+      if (game.shake > 0.5) {
+        ctx.translate((Math.random() - 0.5) * game.shake, (Math.random() - 0.5) * game.shake);
+      }
+      ctx.drawImage(bg, 0, 0);
+      drawLights(now);
+      drawPieces();
+      drawObjects();
+      drawParticles();
+      drawSlashes();
+      ctx.restore();
+
+      // Effetti ambientali dei power-up (con dissolvenza finale)
+      if (now < game.freezeUntil) {
+        drawVignette("200, 240, 255", 0.45 * Math.min(1, (game.freezeUntil - now) / 400));
+      }
+      if (now < game.frenzyUntil) {
+        const pulse = 0.2 + 0.1 * Math.sin(now * 0.02);
+        drawVignette("255, 200, 80", pulse * Math.min(1, (game.frenzyUntil - now) / 400));
+      }
+
+      drawTrails(now);
+      drawCursors();
+      drawTexts();
+      drawHUD(now);
+      drawThumbnail();
+
+      if (game.flash > 0) {
+        ctx.fillStyle = `rgba(255, 40, 40, ${game.flash})`;
+        ctx.fillRect(0, 0, W, H);
+      }
+
+      const blink = Math.sin(now * 0.006) > -0.3;
+
+      if (game.state === "menu") {
+        drawPanel([
+          { text: "🍪 Taglia i Biscotti 2.0 🎄", font: "bold 34px system-ui" },
+          { text: "☝️✌️ Una o due mani: ogni indice è una lama" },
+          { text: "❄️ Rallenta  ·  🎁 Frenesia  ·  ⚠️ Evita il vetro", color: "#ffd6a5" },
+          { text: blink ? "Taglia un biscotto per scegliere la modalità" : "", color: "#7CFFB2", font: "bold 22px system-ui" }
+        ], 60);
+      } else if (game.state === "over") {
+        const title = game.endReason === "lives"
+          ? "💔 Hai rotto troppi ornamenti!"
+          : `⏰ Tempo scaduto! · ${MODES[game.mode].name}`;
+        drawPanel([
+          { text: title, font: "bold 32px system-ui" },
+          { text: `Punteggio: ${game.score}`, font: "bold 28px system-ui", color: "#ffe066" },
+          {
+            text: game.newRecord ? "🏆 Nuovo record!" : `Record: ${game.bests[game.mode]}`,
+            color: game.newRecord ? "#7CFFB2" : "#fff"
+          },
+          { text: `🍪 Tagliati: ${game.sliced}  ·  🔥 Combo max: ${game.bestCombo}  ·  😢 Mancati: ${game.missed}` }
+        ], 60);
+      }
+    }
+
+    // ============ LOOP PRINCIPALE ============
+    function loop(now) {
+      const dtMs = Math.min(now - lastTime, 50);
+      lastTime = now;
+      const f = dtMs / 16.67;
+
+      processHand(now);
+      update(dtMs, f, now);
+      render(now);
+      requestAnimationFrame(loop);
+    }
+
+    // ============ AVVIO ============
+    startBtn.addEventListener("click", async () => {
+      startBtn.disabled = true;
+      try {
+        initAudio();
+
+        statusEl.textContent = "⏳ Caricamento del modello...";
+        const vision = await FilesetResolver.forVisionTasks(
+          "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@latest/wasm"
+        );
+        handLandmarker = await HandLandmarker.createFromOptions(vision, {
+          baseOptions: {
+            modelAssetPath:
+              "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
+            delegate: "GPU"
+          },
+          runningMode: "VIDEO",
+          numHands: CONFIG.numHands
+        });
+
+        statusEl.textContent = "📷 Accesso alla webcam...";
+        video.srcObject = await navigator.mediaDevices.getUserMedia({
+          video: { width: 960, height: 540, facingMode: "user" }
+        });
+        await video.play();
+
+        overlay.style.display = "none";
+        spawnMenuCookies();
+        lastTime = performance.now();
+        requestAnimationFrame(loop);
+      } catch (err) {
+        console.error(err);
+        statusEl.textContent = "❌ Errore: " + err.message;
+        startBtn.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>

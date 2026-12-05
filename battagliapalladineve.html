@@ -1,0 +1,829 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>❄️ Battaglia a Palle di Neve</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; min-height: 100vh; background: #050b18; color: #fff;
+      font-family: system-ui, sans-serif;
+      display: flex; align-items: center; justify-content: center;
+    }
+    #wrap { position: relative; width: min(100vw, 177.78vh); aspect-ratio: 16 / 9; }
+    canvas { width: 100%; height: 100%; display: block; border-radius: 12px; }
+    video { display: none; }
+    #overlay {
+      position: absolute; inset: 0; border-radius: 12px; padding: 20px;
+      display: flex; flex-direction: column; align-items: center; justify-content: center;
+      gap: 16px; text-align: center; background: rgba(5, 11, 24, 0.88);
+    }
+    #overlay h1 { margin: 0; font-size: clamp(26px, 5vw, 50px); }
+    #overlay p { margin: 0; max-width: 640px; line-height: 1.6; opacity: 0.9; }
+    #startBtn {
+      font-size: 22px; padding: 14px 34px; border: none; border-radius: 999px;
+      background: #e63946; color: #fff; cursor: pointer; font-weight: bold;
+    }
+    #startBtn:disabled { opacity: 0.6; cursor: wait; }
+  </style>
+</head>
+<body>
+  <div id="wrap">
+    <canvas id="game" width="960" height="540"></canvas>
+    <div id="overlay">
+      <h1>❄️ Battaglia a Palle di Neve ❄️</h1>
+      <p>
+        ✊ Chiudi la mano a <b>pugno</b> per compattare la palla di neve.<br>
+        🖐️ Fai uno <b>scatto</b> verso il bersaglio e <b>apri la mano</b> per lanciarla!<br>
+        Colpisci elfi 🧝, pupazzi ⛄ e renne 🦌... ma non Babbo Natale 🎅!
+      </p>
+      <button id="startBtn">▶ Avvia la webcam</button>
+      <p id="status"></p>
+    </div>
+  </div>
+  <video id="webcam" autoplay playsinline muted></video>
+
+  <script type="module">
+    import { HandLandmarker, FilesetResolver } from
+      "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@latest";
+
+    // ============ RIFERIMENTI DOM ============
+    const $ = id => document.getElementById(id);
+    const video = $("webcam");
+    const canvas = $("game");
+    const ctx = canvas.getContext("2d");
+    const overlay = $("overlay");
+    const startBtn = $("startBtn");
+    const statusEl = $("status");
+    const W = canvas.width, H = canvas.height;
+
+    // ============ CONFIGURAZIONE ============
+    const CONFIG = {
+      roundTime: 60,        // durata del round (secondi)
+      gravity: 0.38,        // gravità (px/frame²)
+      throwScale: 0.55,     // moltiplicatore velocità mano -> palla
+      maxSpeed: 30,         // velocità massima della palla
+      minSpeed: 4,          // sotto questa soglia la palla "cade" (plop)
+      minFlightFrames: 10,  // frame minimi di volo prima di poter colpire
+      chargeTime: 700,      // ms per caricare completamente la palla
+      minCharge: 0.15,      // carica minima per un lancio valido
+      fistMaxFingers: 0,    // dita estese massime per considerare un pugno
+      openMinFingers: 3,    // dita estese minime per considerare la mano aperta
+      lostHandMs: 150       // ms senza mano prima del rilascio forzato
+    };
+
+    const TARGET_TYPES = [
+      { emoji: "⛄", points: 5,   stay: 2200, size: 70, weight: 40 },
+      { emoji: "🧝", points: 10,  stay: 1500, size: 60, weight: 35 },
+      { emoji: "🦌", points: 20,  stay: 1000, size: 64, weight: 15 },
+      { emoji: "🎅", points: -15, stay: 1600, size: 64, weight: 10, bad: true }
+    ];
+
+    // ============ SCENA: CASE E CAMINI ============
+    const houses = [
+      { x: 30,  w: 210, wall: 350, color: "#7a3b2e" },
+      { x: 265, w: 180, wall: 305, color: "#3d5a80" },
+      { x: 470, w: 230, wall: 335, color: "#6b4c8a" },
+      { x: 725, w: 205, wall: 295, color: "#2a7f62" }
+    ];
+    for (const h of houses) {
+      h.peak = h.wall - h.w * 0.42;
+      const mid = h.x + h.w / 2;
+      const cx = h.x + h.w * 0.72;
+      const roofY = h.peak + (h.wall - h.peak) * ((cx - mid) / (h.w / 2 + 10));
+      h.chimney = { x: cx, w: 38, top: roofY - 48, bottom: roofY + 10 };
+    }
+    const chimneys = houses.map(h => h.chimney);
+
+    // Sfondo statico pre-renderizzato (più performante)
+    const bg = document.createElement("canvas");
+    bg.width = W; bg.height = H;
+    (function paintBackground() {
+      const b = bg.getContext("2d");
+
+      // Cielo
+      const g = b.createLinearGradient(0, 0, 0, H);
+      g.addColorStop(0, "#07142b");
+      g.addColorStop(1, "#1d3b6b");
+      b.fillStyle = g;
+      b.fillRect(0, 0, W, H);
+
+      // Stelle
+      for (let i = 0; i < 90; i++) {
+        b.globalAlpha = 0.3 + Math.random() * 0.7;
+        b.fillStyle = "#fff";
+        b.fillRect(Math.random() * W, Math.random() * 280, 2, 2);
+      }
+      b.globalAlpha = 1;
+
+      // Luna
+      b.shadowColor = "#fdf6d8"; b.shadowBlur = 40;
+      b.fillStyle = "#fdf6d8";
+      b.beginPath(); b.arc(760, 90, 38, 0, Math.PI * 2); b.fill();
+      b.shadowBlur = 0;
+
+      // Case
+      for (const h of houses) {
+        const c = h.chimney;
+
+        // Camino
+        b.fillStyle = "#8c3b2a";
+        b.fillRect(c.x - c.w / 2, c.top, c.w, c.bottom - c.top);
+        b.strokeStyle = "rgba(0,0,0,0.25)"; b.lineWidth = 2;
+        for (let y = c.top + 10; y < c.bottom; y += 12) {
+          b.beginPath(); b.moveTo(c.x - c.w / 2, y); b.lineTo(c.x + c.w / 2, y); b.stroke();
+        }
+
+        // Tetto
+        b.fillStyle = "#2b2d42";
+        b.beginPath();
+        b.moveTo(h.x - 10, h.wall);
+        b.lineTo(h.x + h.w / 2, h.peak);
+        b.lineTo(h.x + h.w + 10, h.wall);
+        b.closePath(); b.fill();
+
+        // Neve sul tetto
+        b.strokeStyle = "#f1f6ff"; b.lineWidth = 8; b.lineCap = "round";
+        b.beginPath();
+        b.moveTo(h.x - 10, h.wall);
+        b.lineTo(h.x + h.w / 2, h.peak);
+        b.lineTo(h.x + h.w + 10, h.wall);
+        b.stroke();
+
+        // Muri
+        b.fillStyle = h.color;
+        b.fillRect(h.x, h.wall, h.w, H - h.wall);
+
+        // Finestre illuminate
+        b.fillStyle = "#ffd166"; b.shadowColor = "#ffd166"; b.shadowBlur = 18;
+        b.fillRect(h.x + h.w * 0.2, h.wall + 35, 34, 40);
+        b.fillRect(h.x + h.w * 0.8 - 34, h.wall + 35, 34, 40);
+        b.shadowBlur = 0;
+
+        // Porta
+        b.fillStyle = "#3b2416";
+        b.fillRect(h.x + h.w / 2 - 20, H - 52 - 75, 40, 75);
+      }
+
+      // Neve a terra
+      b.fillStyle = "#e8f1ff";
+      b.beginPath();
+      b.moveTo(0, H);
+      for (let x = 0; x <= W; x += 10) b.lineTo(x, H - 52 + Math.sin(x / 70) * 6);
+      b.lineTo(W, H);
+      b.closePath(); b.fill();
+    })();
+
+    // ============ AUDIO (sintetizzato) ============
+    let actx = null, noiseBuf = null;
+
+    function initAudio() {
+      actx = new (window.AudioContext || window.webkitAudioContext)();
+      noiseBuf = actx.createBuffer(1, actx.sampleRate * 0.5, actx.sampleRate);
+      const d = noiseBuf.getChannelData(0);
+      for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+    }
+
+    function noise(dur, f0, f1, vol) {
+      const t = actx.currentTime;
+      const src = actx.createBufferSource(); src.buffer = noiseBuf;
+      const filter = actx.createBiquadFilter();
+      filter.type = "bandpass"; filter.Q.value = 1.2;
+      filter.frequency.setValueAtTime(f0, t);
+      filter.frequency.exponentialRampToValueAtTime(f1, t + dur);
+      const gain = actx.createGain();
+      gain.gain.setValueAtTime(vol, t);
+      gain.gain.exponentialRampToValueAtTime(0.001, t + dur);
+      src.connect(filter).connect(gain).connect(actx.destination);
+      src.start(t); src.stop(t + dur);
+    }
+
+    function tone(type, f0, f1, dur, vol) {
+      const t = actx.currentTime;
+      const osc = actx.createOscillator(); osc.type = type;
+      osc.frequency.setValueAtTime(f0, t);
+      osc.frequency.exponentialRampToValueAtTime(f1, t + dur);
+      const gain = actx.createGain();
+      gain.gain.setValueAtTime(vol, t);
+      gain.gain.exponentialRampToValueAtTime(0.001, t + dur);
+      osc.connect(gain).connect(actx.destination);
+      osc.start(t); osc.stop(t + dur);
+    }
+
+    function sfx(name) {
+      if (!actx) return;
+      switch (name) {
+        case "throw": noise(0.25, 600, 2500, 0.3); break;
+        case "hit":   noise(0.15, 1200, 300, 0.5); tone("sine", 220, 60, 0.2, 0.5); break;
+        case "bad":   tone("square", 400, 120, 0.35, 0.12); break;
+        case "plop":  noise(0.12, 400, 200, 0.3); break;
+        case "end":   tone("triangle", 660, 330, 0.6, 0.2); break;
+      }
+    }
+
+    // ============ STATO DI GIOCO ============
+    const game = {
+      state: "menu",          // menu | playing | over
+      score: 0,
+      timeLeft: CONFIG.roundTime,
+      combo: 0,
+      hits: 0,
+      throws: 0,
+      best: Number(localStorage.getItem("snowball-best")) || 0,
+      newRecord: false,
+      canStartAt: 0
+    };
+
+    const hand = {
+      visible: false, landmarks: null,
+      x: W / 2, y: H * 0.8,
+      lastSeen: 0,
+      state: "open",          // open | charging
+      charge: 0,
+      cooldownUntil: 0
+    };
+
+    let handLandmarker;
+    let history = [];          // storico posizioni per la velocità
+    let targets = [];
+    let balls = [];
+    let particles = [];
+    let texts = [];
+    let spawnTimer = 0;
+    let lastVideoTime = -1;
+    let lastTime = 0;
+
+    const snow = Array.from({ length: 120 }, () => ({
+      x: Math.random() * W, y: Math.random() * H,
+      r: Math.random() * 2.2 + 0.6, s: Math.random() * 0.9 + 0.4,
+      o: Math.random() * 100
+    }));
+
+    // ============ UTILITY ============
+    const dist2D = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+    const easeOut = t => 1 - Math.pow(1 - t, 3);
+    const ballScale = b => Math.max(0.5, 1 - b.age / 70); // pseudo-profondità
+
+    function addText(text, x, y, color = "#fff") {
+      texts.push({ text, x, y, color, life: 1 });
+    }
+
+    function splash(x, y, n = 16) {
+      for (let i = 0; i < n; i++) {
+        particles.push({
+          x, y,
+          vx: (Math.random() - 0.5) * 8,
+          vy: (Math.random() - 0.8) * 7,
+          r: 2 + Math.random() * 4,
+          life: 1
+        });
+      }
+    }
+
+    // ============ RILEVAMENTO GESTI ============
+    // Un dito è esteso se la punta è più lontana dal polso rispetto all'articolazione PIP
+    function countExtendedFingers(lm) {
+      const fingers = [[8, 6], [12, 10], [16, 14], [20, 18]]; // [punta, PIP]
+      return fingers.filter(([tip, pip]) =>
+        dist2D(lm[tip], lm[0]) > dist2D(lm[pip], lm[0]) * 1.1
+      ).length;
+    }
+
+    // Velocità di picco (px/frame) negli ultimi 250 ms, su finestre di almeno 50 ms
+    function peakVelocity() {
+      if (history.length < 2) return { x: 0, y: 0 };
+      const lastT = history[history.length - 1].t;
+      let best = { x: 0, y: 0 }, bestSpeed = 0;
+
+      for (let i = history.length - 1; i >= 0; i--) {
+        const a = history[i];
+        if (lastT - a.t > 250) break;
+        for (let j = i - 1; j >= 0; j--) {
+          const b = history[j];
+          const dt = a.t - b.t;
+          if (dt >= 50) {
+            const vx = (a.x - b.x) / dt * 16.67;
+            const vy = (a.y - b.y) / dt * 16.67;
+            const s = Math.hypot(vx, vy);
+            if (s > bestSpeed) { bestSpeed = s; best = { x: vx, y: vy }; }
+            break;
+          }
+        }
+      }
+      return best;
+    }
+
+    function processHand(now) {
+      if (video.currentTime === lastVideoTime) return;
+      lastVideoTime = video.currentTime;
+
+      const res = handLandmarker.detectForVideo(video, now);
+      if (!res.landmarks.length) {
+        hand.visible = false;
+        hand.landmarks = null;
+        return;
+      }
+
+      const lm = res.landmarks[0];
+      const px = (1 - lm[9].x) * W;   // centro del palmo, specchiato
+      const py = lm[9].y * H;
+
+      if (!hand.visible) { hand.x = px; hand.y = py; } // evita "salti"
+      hand.visible = true;
+      hand.landmarks = lm;
+      hand.lastSeen = now;
+      hand.x += (px - hand.x) * 0.5;  // smoothing leggero per il cursore
+      hand.y += (py - hand.y) * 0.5;
+
+      history.push({ x: px, y: py, t: now }); // posizioni grezze per la velocità
+      while (history.length && now - history[0].t > 300) history.shift();
+
+      const extended = countExtendedFingers(lm);
+
+      // Macchina a stati con isteresi
+      if (hand.state === "open") {
+        if (extended <= CONFIG.fistMaxFingers && now > hand.cooldownUntil) {
+          hand.state = "charging";
+          hand.charge = 0;
+        }
+      } else if (hand.state === "charging") {
+        if (extended >= CONFIG.openMinFingers) release(now, false);
+      }
+    }
+
+    function release(now, lost) {
+      hand.state = "open";
+      hand.cooldownUntil = now + 250;
+      if (hand.charge < CONFIG.minCharge) return; // pugno troppo breve: annulla
+
+      const v = peakVelocity();
+      const power = 0.6 + 0.6 * hand.charge;
+      let vx = v.x * CONFIG.throwScale * power;
+      let vy = v.y * CONFIG.throwScale * power;
+      let speed = Math.hypot(vx, vy);
+
+      if (speed > CONFIG.maxSpeed) {
+        vx *= CONFIG.maxSpeed / speed;
+        vy *= CONFIG.maxSpeed / speed;
+        speed = CONFIG.maxSpeed;
+      }
+
+      const r = 9 + 9 * hand.charge;
+
+      if (speed < CONFIG.minSpeed) {
+        if (lost) return; // la mano è solo uscita dall'inquadratura
+        balls.push({ x: hand.x, y: hand.y, vx: vx * 0.3, vy: 1, r, age: 0, weak: true });
+        addText("Più scatto! 💨", hand.x, hand.y - 40, "#9ad1ff");
+        sfx("plop");
+        return;
+      }
+
+      // Un lancio valido avvia la partita dal menu o dal game over
+      if (game.state !== "playing" && now > game.canStartAt) startGame();
+
+      balls.push({ x: hand.x, y: hand.y, vx, vy, r, age: 0 });
+      if (game.state === "playing") game.throws++;
+      sfx("throw");
+    }
+
+    // ============ LOGICA DI GIOCO ============
+    function startGame() {
+      Object.assign(game, {
+        state: "playing", score: 0, timeLeft: CONFIG.roundTime,
+        combo: 0, hits: 0, throws: 0, newRecord: false
+      });
+      targets = [];
+      spawnTimer = 600;
+    }
+
+    function endGame(now) {
+      game.state = "over";
+      game.canStartAt = now + 1500;
+      for (const t of targets) if (t.state !== "hit") t.state = "down";
+      if (game.score > game.best) {
+        game.best = game.score;
+        game.newRecord = true;
+        localStorage.setItem("snowball-best", game.best);
+      }
+      sfx("end");
+    }
+
+    function pickType() {
+      const total = TARGET_TYPES.reduce((s, t) => s + t.weight, 0);
+      let r = Math.random() * total;
+      for (const t of TARGET_TYPES) if ((r -= t.weight) < 0) return t;
+      return TARGET_TYPES[0];
+    }
+
+    function spawnTarget(progress) {
+      const free = chimneys.filter(c => !targets.some(t => t.c === c));
+      if (!free.length) return;
+      const c = free[Math.floor(Math.random() * free.length)];
+      const type = pickType();
+      targets.push({
+        c, type, state: "up", pop: 0,
+        timer: type.stay * (1 - 0.35 * progress) // si nascondono più in fretta col tempo
+      });
+    }
+
+    function targetY(tg) {
+      const s = tg.type.size;
+      return tg.c.top + s * 0.6 - easeOut(Math.max(0, tg.pop)) * s * 1.1;
+    }
+
+    function hitTarget(tg, b, tx, ty) {
+      tg.state = "hit";
+      tg.timer = 350;
+      tg.splatX = b.x - tx;
+      tg.splatY = b.y - ty;
+      splash(b.x, b.y, 18);
+
+      if (tg.type.bad) {
+        game.score = Math.max(0, game.score + tg.type.points);
+        game.combo = 0;
+        addText(`Oh oh oh! 😠 ${tg.type.points}`, tx, ty - 50, "#ff6b6b");
+        sfx("bad");
+      } else {
+        game.combo++;
+        game.hits++;
+        const mult = game.combo >= 5 ? 3 : game.combo >= 3 ? 2 : 1;
+        const pts = tg.type.points * mult;
+        game.score += pts;
+        addText(`+${pts}${mult > 1 ? ` (x${mult})` : ""}`, tx, ty - 50, "#ffe66d");
+        sfx("hit");
+      }
+    }
+
+    function update(dtMs, f, now) {
+      // Neve che cade
+      for (const s of snow) {
+        s.y += s.s * f;
+        s.x += Math.sin((s.y + s.o) / 40) * 0.4 * f;
+        if (s.y > H) { s.y = -5; s.x = Math.random() * W; }
+      }
+
+      // Timer e generazione bersagli
+      if (game.state === "playing") {
+        game.timeLeft -= dtMs / 1000;
+        if (game.timeLeft <= 0) { game.timeLeft = 0; endGame(now); }
+
+        const progress = 1 - game.timeLeft / CONFIG.roundTime;
+        spawnTimer -= dtMs;
+        if (spawnTimer <= 0) {
+          spawnTarget(progress);
+          spawnTimer = 1200 - progress * 600 + Math.random() * 400;
+        }
+      }
+
+      // Animazione bersagli
+      for (const tg of targets) {
+        if (tg.state === "up") {
+          tg.pop = Math.min(1, tg.pop + dtMs / 220);
+          if (tg.pop === 1) tg.state = "stay";
+        } else if (tg.state === "stay") {
+          tg.timer -= dtMs;
+          if (tg.timer <= 0) tg.state = "down";
+        } else if (tg.state === "hit") {
+          tg.timer -= dtMs;
+          if (tg.timer <= 0) tg.pop -= dtMs / 300;
+        } else {
+          tg.pop -= dtMs / 220;
+        }
+      }
+      targets = targets.filter(t => t.state === "up" || t.pop > 0);
+
+      // Palle di neve
+      for (const b of balls) {
+        b.vy += CONFIG.gravity * f;
+        b.x += b.vx * f;
+        b.y += b.vy * f;
+        b.age += f;
+
+        // Collisioni con i bersagli (solo dopo un minimo di volo)
+        if (!b.weak && b.age >= CONFIG.minFlightFrames && game.state === "playing") {
+          const scale = ballScale(b);
+          for (const tg of targets) {
+            if ((tg.state === "up" || tg.state === "stay") && tg.pop > 0.6) {
+              const tx = tg.c.x, ty = targetY(tg);
+              if (Math.hypot(b.x - tx, b.y - ty) < tg.type.size * 0.45 + b.r * scale) {
+                hitTarget(tg, b, tx, ty);
+                b.dead = true;
+                break;
+              }
+            }
+          }
+        }
+
+        // Palla "debole" che cade a terra
+        if (!b.dead && b.weak && b.y > H - 45) {
+          splash(b.x, H - 45, 8);
+          b.dead = true;
+        }
+
+        // Palla uscita dallo schermo = tiro mancato
+        if (!b.dead && (b.y > H + 40 || b.x < -60 || b.x > W + 60)) {
+          b.dead = true;
+          if (!b.weak && game.state === "playing") game.combo = 0;
+        }
+      }
+      balls = balls.filter(b => !b.dead);
+
+      // Particelle
+      for (const p of particles) {
+        p.vy += 0.3 * f;
+        p.x += p.vx * f;
+        p.y += p.vy * f;
+        p.life -= dtMs / 700;
+      }
+      particles = particles.filter(p => p.life > 0);
+
+      // Testi fluttuanti
+      for (const t of texts) {
+        t.y -= 0.8 * f;
+        t.life -= dtMs / 900;
+      }
+      texts = texts.filter(t => t.life > 0);
+    }
+
+    // ============ RENDERING ============
+    function drawSnowball(x, y, r) {
+      const g = ctx.createRadialGradient(x - r * 0.3, y - r * 0.3, r * 0.1, x, y, r);
+      g.addColorStop(0, "#ffffff");
+      g.addColorStop(1, "#bcd6f5");
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.arc(x, y, r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    function drawTargets(now) {
+      ctx.save();
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+
+      for (const tg of targets) {
+        const c = tg.c, s = tg.type.size;
+        const cy = targetY(tg);
+
+        ctx.save();
+        // Clip: il bersaglio è visibile solo sopra la bocca del camino
+        ctx.beginPath();
+        ctx.rect(c.x - s, 0, s * 2, c.top);
+        ctx.clip();
+
+        const wobble = tg.state === "hit"
+          ? Math.sin(now * 0.05) * 0.3
+          : Math.sin(now * 0.006 + c.x) * 0.06;
+
+        ctx.translate(c.x, cy);
+        ctx.rotate(wobble);
+        ctx.font = `${s}px serif`;
+        ctx.fillText(tg.type.emoji, 0, 0);
+
+        // Macchia di neve sul bersaglio colpito
+        if (tg.state === "hit") {
+          ctx.fillStyle = "rgba(255,255,255,0.92)";
+          const blobs = [[0, 0, 14], [10, -6, 9], [-9, 7, 8], [6, 10, 7], [-11, -8, 6]];
+          for (const [dx, dy, r] of blobs) {
+            ctx.beginPath();
+            ctx.arc(tg.splatX + dx, tg.splatY + dy, r, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        }
+        ctx.restore();
+      }
+      ctx.restore();
+
+      // Bordo innevato dei camini (copre la base dei bersagli)
+      ctx.fillStyle = "#f1f6ff";
+      for (const c of chimneys) ctx.fillRect(c.x - c.w / 2 - 5, c.top - 6, c.w + 10, 12);
+    }
+
+    function drawSnow() {
+      ctx.fillStyle = "rgba(255,255,255,0.85)";
+      for (const s of snow) {
+        ctx.beginPath();
+        ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    function drawBalls() {
+      for (const b of balls) drawSnowball(b.x, b.y, b.r * ballScale(b));
+    }
+
+    function drawParticles() {
+      for (const p of particles) {
+        ctx.globalAlpha = Math.max(0, p.life);
+        ctx.fillStyle = "#fff";
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.globalAlpha = 1;
+    }
+
+    function drawTexts() {
+      ctx.save();
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.font = "bold 26px system-ui";
+      ctx.shadowColor = "rgba(0,0,0,0.7)";
+      ctx.shadowBlur = 6;
+      for (const t of texts) {
+        ctx.globalAlpha = Math.max(0, t.life);
+        ctx.fillStyle = t.color;
+        ctx.fillText(t.text, t.x, t.y);
+      }
+      ctx.restore();
+    }
+
+    function drawHand() {
+      ctx.save();
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+
+      if (!hand.visible) {
+        ctx.font = "bold 22px system-ui";
+        ctx.fillStyle = "rgba(255,255,255,0.85)";
+        ctx.fillText("👋 Mostra la mano alla webcam", W / 2, H - 25);
+        ctx.restore();
+        return;
+      }
+
+      if (hand.state === "charging") {
+        const r = 9 + 9 * hand.charge;
+        // Anello di carica
+        ctx.strokeStyle = hand.charge >= 1 ? "#7CFFB2" : "rgba(255,255,255,0.7)";
+        ctx.lineWidth = 4;
+        ctx.beginPath();
+        ctx.arc(hand.x, hand.y, r + 12, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * hand.charge);
+        ctx.stroke();
+        drawSnowball(hand.x, hand.y, r);
+      } else {
+        ctx.font = "44px serif";
+        ctx.fillText("🧤", hand.x, hand.y);
+      }
+      ctx.restore();
+    }
+
+    function drawThumbnail() {
+      const tw = 192, th = 108, tx = W - tw - 12, ty = H - th - 12;
+      ctx.save();
+      ctx.globalAlpha = 0.85;
+      ctx.translate(tx + tw, ty);
+      ctx.scale(-1, 1);
+      ctx.drawImage(video, 0, 0, tw, th);
+      ctx.restore();
+
+      if (hand.landmarks) {
+        ctx.fillStyle = hand.state === "charging" ? "#ff6b6b" : "#7CFFB2";
+        for (const p of hand.landmarks) {
+          ctx.fillRect(tx + (1 - p.x) * tw - 2, ty + p.y * th - 2, 4, 4);
+        }
+      }
+      ctx.strokeStyle = "rgba(255,255,255,0.6)";
+      ctx.lineWidth = 2;
+      ctx.strokeRect(tx, ty, tw, th);
+    }
+
+    function drawHUD() {
+      ctx.save();
+      ctx.textBaseline = "top";
+      ctx.shadowColor = "rgba(0,0,0,0.7)";
+      ctx.shadowBlur = 6;
+
+      ctx.textAlign = "left";
+      ctx.font = "bold 28px system-ui";
+      ctx.fillStyle = "#fff";
+      ctx.fillText(`❄️ ${game.score}`, 20, 16);
+
+      if (game.combo >= 2) {
+        ctx.font = "bold 20px system-ui";
+        ctx.fillStyle = "#ffe66d";
+        ctx.fillText(`Combo ${game.combo} 🔥`, 20, 52);
+      }
+
+      ctx.textAlign = "center";
+      ctx.font = "bold 30px system-ui";
+      ctx.fillStyle = game.state === "playing" && game.timeLeft <= 10 ? "#ff6b6b" : "#fff";
+      ctx.fillText(`⏱️ ${Math.ceil(game.timeLeft)}`, W / 2, 14);
+
+      ctx.textAlign = "right";
+      ctx.font = "bold 22px system-ui";
+      ctx.fillStyle = "#fff";
+      ctx.fillText(`🏆 ${game.best}`, W - 20, 18);
+      ctx.restore();
+    }
+
+    function drawPanel(lines) {
+      const pw = 600, lh = 44, ph = 50 + lines.length * lh;
+      const px = (W - pw) / 2, py = (H - ph) / 2 - 30;
+
+      ctx.save();
+      ctx.fillStyle = "rgba(5, 11, 24, 0.75)";
+      ctx.fillRect(px, py, pw, ph);
+      ctx.strokeStyle = "rgba(255,255,255,0.3)";
+      ctx.strokeRect(px, py, pw, ph);
+
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      lines.forEach((l, i) => {
+        ctx.font = l.font || "24px system-ui";
+        ctx.fillStyle = l.color || "#fff";
+        ctx.fillText(l.text, W / 2, py + 45 + i * lh);
+      });
+      ctx.restore();
+    }
+
+    function render(now) {
+      ctx.drawImage(bg, 0, 0);
+      drawTargets(now);
+      drawSnow();
+      drawBalls();
+      drawParticles();
+      drawTexts();
+      drawHand();
+      drawHUD();
+      drawThumbnail();
+
+      const blink = Math.sin(now * 0.006) > -0.3;
+
+      if (game.state === "menu") {
+        drawPanel([
+          { text: "❄️ Pronto alla battaglia? ❄️", font: "bold 34px system-ui" },
+          { text: "✊ Pugno = compatta la palla di neve" },
+          { text: "🖐️ Scatto + mano aperta = lancio!" },
+          { text: "🎅 Non colpire Babbo Natale!", color: "#ff9b9b" },
+          { text: blink ? "Lancia una palla di neve per iniziare" : "", color: "#7CFFB2", font: "bold 24px system-ui" }
+        ]);
+      } else if (game.state === "over") {
+        const precision = game.throws ? Math.round((game.hits / game.throws) * 100) : 0;
+        drawPanel([
+          { text: "⏰ Tempo scaduto!", font: "bold 36px system-ui" },
+          { text: `Punteggio: ${game.score}`, font: "bold 28px system-ui", color: "#ffe66d" },
+          { text: game.newRecord ? "🏆 Nuovo record!" : `Record: ${game.best}`, color: game.newRecord ? "#7CFFB2" : "#fff" },
+          { text: `🎯 Precisione: ${precision}% (${game.hits}/${game.throws})` },
+          { text: now > game.canStartAt && blink ? "Lancia di nuovo per rigiocare" : "", color: "#7CFFB2", font: "bold 24px system-ui" }
+        ]);
+      }
+    }
+
+    // ============ LOOP PRINCIPALE ============
+    function loop(now) {
+      const dtMs = Math.min(now - lastTime, 50);
+      lastTime = now;
+      const f = dtMs / 16.67;
+
+      processHand(now);
+
+      if (hand.state === "charging") {
+        hand.charge = Math.min(1, hand.charge + dtMs / CONFIG.chargeTime);
+        // Mano persa durante lo scatto (motion blur): rilascio forzato
+        if (now - hand.lastSeen > CONFIG.lostHandMs) release(now, true);
+      }
+
+      update(dtMs, f, now);
+      render(now);
+      requestAnimationFrame(loop);
+    }
+
+    // ============ AVVIO ============
+    startBtn.addEventListener("click", async () => {
+      startBtn.disabled = true;
+      try {
+        initAudio();
+
+        statusEl.textContent = "⏳ Caricamento del modello...";
+        const vision = await FilesetResolver.forVisionTasks(
+          "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@latest/wasm"
+        );
+        handLandmarker = await HandLandmarker.createFromOptions(vision, {
+          baseOptions: {
+            modelAssetPath:
+              "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
+            delegate: "GPU"
+          },
+          runningMode: "VIDEO",
+          numHands: 1
+        });
+
+        statusEl.textContent = "📷 Accesso alla webcam...";
+        video.srcObject = await navigator.mediaDevices.getUserMedia({
+          video: { width: 960, height: 540, facingMode: "user" }
+        });
+        await video.play();
+
+        overlay.style.display = "none";
+        lastTime = performance.now();
+        requestAnimationFrame(loop);
+      } catch (err) {
+        console.error(err);
+        statusEl.textContent = "❌ Errore: " + err.message;
+        startBtn.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>
