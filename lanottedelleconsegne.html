@@ -1,0 +1,878 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>🛷 La Notte delle Consegne</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; min-height: 100vh; background: #02060f; color: #fff;
+      font-family: system-ui, sans-serif;
+      display: flex; align-items: center; justify-content: center;
+    }
+    #wrap { position: relative; width: min(100vw, 177.78vh); aspect-ratio: 16 / 9; }
+    canvas { width: 100%; height: 100%; display: block; border-radius: 12px; }
+    video { display: none; }
+    #overlay {
+      position: absolute; inset: 0; border-radius: 12px; padding: 20px;
+      display: flex; flex-direction: column; align-items: center; justify-content: center;
+      gap: 16px; text-align: center; background: rgba(2, 6, 15, 0.92);
+    }
+    #overlay h1 { margin: 0; font-size: clamp(26px, 5vw, 50px); }
+    #overlay p { margin: 0; max-width: 700px; line-height: 1.6; opacity: 0.92; }
+    #startBtn {
+      font-size: 22px; padding: 14px 34px; border: none; border-radius: 999px;
+      background: #d62828; color: #fff; cursor: pointer; font-weight: bold;
+    }
+    #startBtn:disabled { opacity: 0.6; cursor: wait; }
+  </style>
+</head>
+<body>
+  <div id="wrap">
+    <canvas id="game" width="960" height="540"></canvas>
+    <div id="overlay">
+      <h1>🛷 La Notte delle Consegne 🎄</h1>
+      <p>
+        ✋✋ Tieni le <b>mani aperte</b> come se impugnassi un volante: <b>inclinale</b> per salire e scendere, <b>allargale</b> per accelerare.<br>
+        ✊ Chiudi il <b>pugno</b> per sganciare il regalo giusto sul camino.<br>
+        🧝 Raccogli gli elfi sui tetti: più sono, più punti fai... ma se urti un ostacolo ne perdi uno!<br>
+        🥕 Le carote caricano il turbo: <b>scrolla le mani verso il basso</b> per frustare le renne.<br>
+        <small>Con una sola mano l'altezza del palmo guida la slitta. Da tastiera: frecce, Spazio e Shift.</small>
+      </p>
+      <button id="startBtn">▶ Avvia la webcam</button>
+      <p id="status"></p>
+    </div>
+  </div>
+  <video id="webcam" autoplay playsinline muted></video>
+
+  <script type="module">
+    import { HandLandmarker, FilesetResolver } from
+      "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@latest";
+
+    // ============ RIFERIMENTI DOM ============
+    const $ = id => document.getElementById(id);
+    const video = $("webcam");
+    const canvas = $("game");
+    const ctx = canvas.getContext("2d");
+    const overlay = $("overlay");
+    const startBtn = $("startBtn");
+    const statusEl = $("status");
+    const W = canvas.width, H = canvas.height;
+    const GROUND = H - 70;
+
+    // ============ CONFIGURAZIONE ============
+    const CONFIG = {
+      time: 90,             // durata della partita (secondi)
+      maxElves: 5,          // elfi massimi in catena
+      gravity: 0.4,         // gravità dei regali (px/frame²)
+      baseSpeed: 3.6,       // velocità di scorrimento minima (px/frame)
+      speedRange: 4.4,      // incremento con le mani larghe
+      turboMult: 1.6,       // moltiplicatore di velocità del turbo
+      turboDrain: 0.25,     // consumo del turbo (barra/secondo)
+      carrotGain: 0.35,     // ricarica per ogni carota
+      hitInvulnMs: 1500,    // invulnerabilità dopo un urto
+      giftRefillMs: 2500,   // tempo di ricarica di un regalo
+      spreadMin: 2.5,       // distanza mani "vicine" (in larghezze di palmo)
+      spreadMax: 7,         // distanza mani "larghe"
+      tiltRange: 0.6,       // inclinazione (rad) per lo sterzo massimo
+      deadZone: 0.08,       // zona morta dello sterzo (rad)
+      whipSpeed: 1.6,       // velocità di scrollata per il turbo (altezze/s)
+      handLostMs: 400       // dopo questo tempo senza mani si torna al neutro
+    };
+    const GIFTS = ["🧸", "🚂", "🎮"];
+    const HOUSE_COLORS = ["#7a3b2e", "#3d5a80", "#6b4c8a", "#2a7f62", "#8a5a2b"];
+
+    // ============ UTILITY ============
+    const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+    const rand = (a, b) => a + Math.random() * (b - a);
+    const pick = arr => arr[Math.floor(Math.random() * arr.length)];
+    const hash = n => { const s = Math.sin(n * 127.1) * 43758.5453; return s - Math.floor(s); };
+    function mix(c1, c2, t) {
+      const p = c => [1, 3, 5].map(i => parseInt(c.slice(i, i + 2), 16));
+      const a = p(c1), b = p(c2);
+      return `rgb(${a.map((v, i) => Math.round(v + (b[i] - v) * t)).join(",")})`;
+    }
+    function circleRect(cx, cy, r, x1, y1, x2, y2) {
+      const px = clamp(cx, x1, x2), py = clamp(cy, y1, y2);
+      return (cx - px) ** 2 + (cy - py) ** 2 <= r * r;
+    }
+    function line(x1, y1, x2, y2) { ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke(); }
+
+    // ============ AUDIO ============
+    let actx = null;
+    function initAudio() { actx = new (window.AudioContext || window.webkitAudioContext)(); }
+    function tone(type, f0, f1, dur, vol, delay = 0) {
+      if (!actx) return;
+      const t = actx.currentTime + delay;
+      const osc = actx.createOscillator(); osc.type = type;
+      osc.frequency.setValueAtTime(f0, t);
+      osc.frequency.exponentialRampToValueAtTime(f1, t + dur);
+      const gain = actx.createGain();
+      gain.gain.setValueAtTime(vol, t);
+      gain.gain.exponentialRampToValueAtTime(0.001, t + dur);
+      osc.connect(gain).connect(actx.destination);
+      osc.start(t); osc.stop(t + dur);
+    }
+    function sfx(name) {
+      switch (name) {
+        case "drop":    tone("sine", 900, 400, 0.2, 0.12); break;
+        case "deliver": [523, 659, 784, 1047].forEach((f, i) => tone("triangle", f, f, 0.16, 0.15, i * 0.06)); break;
+        case "wrong":   tone("square", 300, 200, 0.25, 0.08); break;
+        case "elf":     tone("sine", 700, 1400, 0.25, 0.15); tone("sine", 1000, 1800, 0.2, 0.1, 0.1); break;
+        case "carrot":  tone("triangle", 600, 900, 0.15, 0.12); break;
+        case "hit":     tone("sawtooth", 200, 50, 0.4, 0.15); break;
+        case "turbo":   tone("sawtooth", 150, 700, 0.6, 0.1); break;
+        case "end":     [784, 659, 523, 392].forEach((f, i) => tone("triangle", f, f, 0.3, 0.15, i * 0.15)); break;
+      }
+    }
+
+    // ============ STATO ============
+    const game = {
+      state: "menu",      // menu | playing | over
+      score: 0, timeLeft: CONFIG.time,
+      best: Number(localStorage.getItem("sleigh-best")) || 0,
+      newRecord: false, delivered: 0, wrong: 0, maxElves: 0, bonus: 0,
+      canStartAt: 0, shake: 0, flash: 0, invulnUntil: 0, stunUntil: 0
+    };
+    const sleigh = { x: 250, y: 220, vy: 0, slot: { gift: pick(GIFTS), refill: 0 } };
+    const turbo = { meter: 0.35, active: false };
+    const inp = {
+      hands: 0, lastHand: 0, mode: "none", activeMode: "none",
+      steerRaw: 0, throttleRaw: 0.5, targetY: 0.5, steer: 0, throttle: 0.5,
+      drop: false, whip: false, fistFrames: 0, fistCool: 0, whipCool: 0, prevAvg: null
+    };
+    const keys = {};
+
+    let handLandmarker, lastVideoTime = -1, lastLandmarks = [], lastTime = 0;
+    let houses = [], obstacles = [], gifts = [], elves = [], particles = [], texts = [], hist = [];
+    let worldSpeed = 3, scroll = 0, groundGap = 0, skyGap = 800;
+
+    const stars = Array.from({ length: 90 }, () => ({ x: Math.random() * W, y: Math.random() * 300, a: Math.random(), p: Math.random() * 6 }));
+    const snow = Array.from({ length: 90 }, () => ({ x: Math.random() * W, y: Math.random() * H, r: rand(0.8, 2.4), s: rand(0.4, 1.2) }));
+
+    // ============ EFFETTI ============
+    function addText(text, x, y, color = "#fff", size = 24) { texts.push({ text, x, y, color, size, life: 1 }); }
+    function sparkles(x, y, color = "#fff3b0", n = 14) {
+      for (let i = 0; i < n; i++) {
+        const a = Math.random() * Math.PI * 2, s = 1.5 + Math.random() * 4;
+        particles.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, size: 2 + Math.random() * 2.5, color, life: 1, g: 0.05 });
+      }
+    }
+
+    // ============ RILEVAMENTO MANI ============
+    // Un dito è esteso se la punta è più lontana dal polso rispetto all'articolazione PIP
+    function extendedFingers(lm) {
+      const d = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+      return [[8, 6], [12, 10], [16, 14], [20, 18]]
+        .filter(([tip, pip]) => d(lm[tip], lm[0]) > d(lm[pip], lm[0]) * 1.1).length;
+    }
+
+    function processHands(now) {
+      if (video.currentTime === lastVideoTime) return;
+      lastVideoTime = video.currentTime;
+
+      const res = handLandmarker.detectForVideo(video, now);
+      lastLandmarks = res.landmarks;
+      const ASPECT = 16 / 9; // corregge la distorsione tra asse x e y normalizzati
+
+      const hands = res.landmarks.map(lm => ({
+        x: 1 - lm[9].x, y: lm[9].y,
+        size: Math.max(0.02, Math.hypot((lm[0].x - lm[9].x) * ASPECT, lm[0].y - lm[9].y)),
+        fist: extendedFingers(lm) === 0
+      }));
+      inp.hands = hands.length;
+      if (!hands.length) { inp.fistFrames = 0; inp.prevAvg = null; return; }
+      inp.lastHand = now;
+
+      // Pugno: sgancia (richiede 2 frame consecutivi per evitare falsi positivi)
+      inp.fistFrames = hands.some(h => h.fist) ? inp.fistFrames + 1 : 0;
+      if (inp.fistFrames === 2 && now > inp.fistCool) { inp.drop = true; inp.fistCool = now + 450; }
+
+      // Frustata: movimento rapido verso il basso
+      const avg = hands.reduce((s, h) => s + h.y, 0) / hands.length;
+      if (inp.prevAvg && now - inp.prevAvg.t < 150) {
+        const v = (avg - inp.prevAvg.y) / (now - inp.prevAvg.t) * 1000;
+        if (v > CONFIG.whipSpeed && now > inp.whipCool) { inp.whip = true; inp.whipCool = now + 1200; }
+      }
+      inp.prevAvg = { y: avg, t: now };
+
+      if (hands.length >= 2) {
+        // Redini a due mani
+        const [l, r] = hands.slice(0, 2).sort((a, b) => a.x - b.x);
+        const dx = (r.x - l.x) * ASPECT, dy = r.y - l.y;
+        const angle = Math.atan2(dy, dx);
+        const steer = Math.abs(angle) < CONFIG.deadZone ? 0 : angle / CONFIG.tiltRange;
+        inp.steerRaw = clamp(steer, -1, 1);
+        const spread = Math.hypot(dx, dy) / ((l.size + r.size) / 2);
+        inp.throttleRaw = clamp((spread - CONFIG.spreadMin) / (CONFIG.spreadMax - CONFIG.spreadMin), 0, 1);
+        inp.mode = "two";
+      } else {
+        // Una mano: l'altezza del palmo è la quota
+        inp.targetY = clamp((hands[0].y - 0.2) / 0.6, 0, 1);
+        inp.throttleRaw = 0.5;
+        inp.mode = "one";
+      }
+    }
+
+    window.addEventListener("keydown", e => {
+      keys[e.code] = true;
+      if (e.code === "Space" && !e.repeat) { inp.drop = true; e.preventDefault(); }
+      if ((e.code === "ShiftLeft" || e.code === "ShiftRight") && !e.repeat) inp.whip = true;
+    });
+    window.addEventListener("keyup", e => { keys[e.code] = false; });
+
+    // ============ LOGICA DI GIOCO ============
+    function progress() { return game.state === "playing" ? 1 - game.timeLeft / CONFIG.time : game.state === "over" ? 1 : 0; }
+
+    function startGame() {
+      Object.assign(game, {
+        state: "playing", score: 0, timeLeft: CONFIG.time, newRecord: false,
+        delivered: 0, wrong: 0, maxElves: 0, bonus: 0, invulnUntil: 0, stunUntil: 0
+      });
+      sleigh.y = 220; sleigh.vy = 0; sleigh.slot = { gift: pick(GIFTS), refill: 0 };
+      turbo.meter = 0.35; turbo.active = false;
+      elves = []; houses = []; obstacles = []; gifts = []; hist = [];
+      groundGap = 0; skyGap = 900;
+    }
+
+    function endGame(now) {
+      game.state = "over";
+      game.canStartAt = now + 1800;
+      game.bonus = elves.length * 25;
+      game.score += game.bonus;
+      if (game.score > game.best) {
+        game.best = game.score; game.newRecord = true;
+        localStorage.setItem("sleigh-best", game.best);
+      }
+      turbo.active = false;
+      sfx("end");
+    }
+
+    function spawnHouse() {
+      const w = rand(120, 160), x = W + 40;
+      const wallTop = GROUND - 70, peak = wallTop - 55;
+      const cx = w * 0.72;
+      const roofAt = ox => peak + (wallTop - peak) * (Math.abs(ox - w / 2) / (w / 2 + 8));
+      const chance = elves.length < 2 ? 0.45 : 0.3;
+      const ox = w * 0.28;
+		houses.push({
+		  x, w, wallTop, peak, cx, chTop: roofAt(cx) - 36,
+		  wish: pick(GIFTS), done: false, ok: false, doneT: 0,   // ✅ aggiunto
+		  color: pick(HOUSE_COLORS),
+		  elf: Math.random() < chance ? { taken: false, ox, oy: roofAt(ox) - 16 } : null
+		});
+    }
+
+    function spawnGround(t) {
+      if (game.state === "playing" && t > 0.06 && Math.random() < 0.18) {
+        obstacles.push({ type: "tower", x: W + 40, w: 44, h: rand(170, 220) });
+      } else spawnHouse();
+    }
+
+    function spawnSky(t) {
+      if (t < 0.04) return;
+      const r = Math.random();
+      if (r < 0.25) {
+        obstacles.push({ type: "carrot", x: W + 40, y: rand(90, 360), ph: Math.random() * 6 });
+      } else if (r < 0.55) {
+        obstacles.push({ type: "cloud", x: W + 60, y0: rand(90, 320), r: 40, ph: Math.random() * 6 });
+      } else if (r < 0.8) {
+        const y0 = rand(100, 340);
+        for (let i = 0; i < 3; i++) obstacles.push({ type: "bird", x: W + 40 + i * 50, y0: y0 + i * 18, ph: i * 0.8, extra: 1.5 });
+      } else {
+        obstacles.push({ type: "rocket", x: W + 40, y: GROUND, apex: rand(140, 280), vy: -6 });
+      }
+    }
+
+    function hitTest(o, now) {
+      const x1 = sleigh.x - 35, x2 = sleigh.x + 105, y1 = sleigh.y - 22, y2 = sleigh.y + 22;
+      switch (o.type) {
+        case "tower":  return x2 > o.x && x1 < o.x + o.w && y2 > GROUND - o.h;
+        case "cloud":  return circleRect(o.x, o.y, o.r, x1, y1, x2, y2);
+        case "bird":   return circleRect(o.x, o.y, 14, x1, y1, x2, y2);
+        case "rocket": return circleRect(o.x, o.y, 8, x1, y1, x2, y2);
+        case "burst":  return circleRect(o.x, o.y, o.rad, x1, y1, x2, y2);
+        case "carrot": return circleRect(o.x, o.y, 28, x1, y1, x2, y2);
+      }
+      return false;
+    }
+
+    function hitObstacle(now) {
+      game.invulnUntil = now + CONFIG.hitInvulnMs;
+      game.shake = 14; game.flash = 0.5;
+      sfx("hit");
+      if (elves.length) {
+        const e = elves.pop();
+        const p = elfPos(elves.length);
+        addText("🧝💨 Un elfo è scappato!", clamp(p.x, 150, W - 150), p.y - 30, "#ff9b9b", 24);
+      } else {
+        game.score = Math.max(0, game.score - 30);
+        game.stunUntil = now + 800;
+        addText("Ahi! -30", sleigh.x + 40, sleigh.y - 40, "#ff6b6b", 26);
+      }
+    }
+
+    function elfPos(i) {
+      const idx = hist.length - 1 - (i + 1) * 9;
+      const y = hist[Math.max(0, idx)] ?? sleigh.y;
+      return { x: sleigh.x - 62 - i * 46, y: y + 14 };
+    }
+
+    // Il regalo, sganciato adesso, colpirebbe questo camino?
+    function predictHit(h) {
+      if (h.done) return false;
+      const d = h.chTop - (sleigh.y + 20);
+      if (d <= 0) return false;
+      const g = CONFIG.gravity;
+      const t = (-1 + Math.sqrt(1 + 2 * g * d)) / g;
+      return Math.abs(h.x + h.cx - worldSpeed * t - sleigh.x) < 26;
+    }
+
+    function dropGift() {
+      const avail = [sleigh.slot, ...elves].filter(s => s.gift);
+      if (!avail.length) { addText("Niente regali! ⏳", sleigh.x, sleigh.y - 40, "#ffd6a5", 20); return; }
+      const target = houses.find(predictHit);
+      const slot = (target && avail.find(s => s.gift === target.wish)) || avail[0];
+      gifts.push({ x: sleigh.x, y: sleigh.y + 20, vy: 1, emoji: slot.gift, rot: 0 });
+      slot.gift = null; slot.refill = CONFIG.giftRefillMs;
+      sfx("drop");
+    }
+
+    function deliver(h, g) {
+      h.done = true;
+      const match = g.emoji === h.wish;
+      h.ok = match;
+      const mult = 1 + elves.length;
+      const x = h.x + h.cx;
+      if (match) {
+        const pts = 50 * mult;
+        game.score += pts; game.delivered++;
+        addText(`+${pts} ${g.emoji}${mult > 1 ? ` (x${mult})` : ""}`, clamp(x, 100, W - 100), h.chTop - 70, "#ffe66d", 28);
+        sparkles(x, h.chTop, "#ffe66d", 18);
+        sfx("deliver");
+      } else {
+        game.score += 10; game.wrong++;
+        addText("Non era quello! +10 😕", clamp(x, 120, W - 120), h.chTop - 70, "#9ad1ff", 22);
+        sfx("wrong");
+      }
+    }
+
+    function update(dtMs, f, now) {
+      const t = progress();
+      const playing = game.state === "playing";
+
+      // --- Input unificato (mani o tastiera) ---
+      const keyY = (keys.ArrowDown || keys.KeyS ? 1 : 0) - (keys.ArrowUp || keys.KeyW ? 1 : 0);
+      const keyX = (keys.ArrowRight || keys.KeyD ? 1 : 0) - (keys.ArrowLeft || keys.KeyA ? 1 : 0);
+      let steer = 0, throttle = 0.5, mode = "none";
+      if (keyY || keyX) { mode = "key"; steer = keyY; throttle = clamp(0.5 + keyX * 0.5, 0, 1); }
+      else if (now - inp.lastHand < CONFIG.handLostMs) { mode = inp.mode; steer = inp.steerRaw; throttle = inp.throttleRaw; }
+      inp.activeMode = mode;
+      inp.steer += (steer - inp.steer) * 0.25 * f;
+      inp.throttle += (throttle - inp.throttle) * 0.15 * f;
+
+      if (inp.drop) {
+        inp.drop = false;
+        if (playing) dropGift();
+        else if (game.state === "menu" || (game.state === "over" && now > game.canStartAt)) startGame();
+      }
+
+      // --- Turbo ---
+      if (inp.whip) {
+        inp.whip = false;
+        if (playing && !turbo.active && turbo.meter >= 0.15) {
+          turbo.active = true; sfx("turbo");
+          addText("⚡ TURBO!", sleigh.x + 60, sleigh.y - 50, "#ffe66d", 30);
+        }
+      }
+      if (turbo.active) {
+        turbo.meter -= CONFIG.turboDrain * dtMs / 1000;
+        if (turbo.meter <= 0 || !playing) { turbo.meter = Math.max(0, turbo.meter); turbo.active = false; }
+        particles.push({ x: sleigh.x - 40, y: sleigh.y + rand(-8, 14), vx: -rand(3, 6), vy: rand(-1, 1), size: rand(3, 6), color: pick(["#ffe66d", "#ff9e4d", "#fff"]), life: 0.6, g: 0 });
+      }
+
+      // --- Velocità del mondo ---
+      let speed = CONFIG.baseSpeed + inp.throttle * CONFIG.speedRange + t * 0.8;
+      if (turbo.active) speed *= CONFIG.turboMult;
+      if (now < game.stunUntil) speed *= 0.5;
+      if (!playing) speed = game.state === "menu" ? 2.8 : 1.5;
+      worldSpeed += (speed - worldSpeed) * 0.1 * f;
+      scroll += worldSpeed * f;
+
+      // --- Slitta ---
+      if (game.state === "menu") {
+        sleigh.y = 220 + Math.sin(now * 0.002) * 20; sleigh.vy = 0;
+      } else if (mode === "one") {
+        const ty = 80 + inp.targetY * (GROUND - 130 - 80);
+        const nv = (ty - sleigh.y) * 0.1;
+        sleigh.vy += (nv - sleigh.vy) * 0.3 * f;
+        sleigh.y += sleigh.vy * f;
+      } else {
+        sleigh.vy += (inp.steer * 6.5 - sleigh.vy) * 0.2 * f;
+        sleigh.y += sleigh.vy * f;
+      }
+      sleigh.y = clamp(sleigh.y, 60, GROUND - 50);
+      hist.push(sleigh.y); if (hist.length > 140) hist.shift();
+
+      // --- Ricarica regali ---
+      for (const s of [sleigh.slot, ...elves]) {
+        if (!s.gift) { s.refill -= dtMs; if (s.refill <= 0) s.gift = pick(GIFTS); }
+      }
+
+      // --- Timer e generazione ---
+      if (playing) {
+        game.timeLeft -= dtMs / 1000;
+        if (game.timeLeft <= 0) { game.timeLeft = 0; endGame(now); }
+      }
+      if (game.state !== "over") {
+        groundGap -= worldSpeed * f;
+        if (groundGap <= 0) { spawnGround(t); groundGap = rand(300, 420) - t * 60; }
+      }
+      if (playing) {
+        skyGap -= worldSpeed * f;
+        if (skyGap <= 0) { spawnSky(t); skyGap = rand(260, 460) - t * 110; }
+      }
+
+      // --- Case ---
+      for (const h of houses) {
+        h.x -= worldSpeed * f;
+        if (h.done) h.doneT += dtMs;
+        if (playing && h.elf && !h.elf.taken) {
+          const ex = h.x + h.elf.ox, ey = h.elf.oy;
+          if (Math.hypot(ex - (sleigh.x + 10), ey - sleigh.y) < 58) {
+            h.elf.taken = true;
+            if (elves.length < CONFIG.maxElves) {
+              elves.push({ gift: pick(GIFTS), refill: 0 });
+              game.maxElves = Math.max(game.maxElves, elves.length);
+              addText(`🧝 +1 elfo (x${1 + elves.length})`, clamp(ex, 120, W - 120), ey - 30, "#7CFFB2", 24);
+            } else {
+              game.score += 25;
+              addText("Squadra al completo! +25", clamp(ex, 140, W - 140), ey - 30, "#ffe66d", 22);
+            }
+            sparkles(ex, ey, "#7CFFB2", 14); sfx("elf");
+          }
+        }
+      }
+      houses = houses.filter(h => h.x + h.w > -60);
+
+      // --- Ostacoli e raccoglibili ---
+      for (const o of obstacles) {
+        o.x -= (worldSpeed + (o.extra || 0)) * f;
+        if (o.type === "cloud") { o.y = o.y0 + Math.sin(now * 0.002 + o.ph) * 30; }
+        else if (o.type === "bird") { o.y = o.y0 + Math.sin(now * 0.006 + o.ph) * 25; }
+        else if (o.type === "carrot") { o.y = (o.y0 ??= o.y) + Math.sin(now * 0.004 + o.ph) * 8; }
+        else if (o.type === "rocket") {
+          o.y += o.vy * f;
+          particles.push({ x: o.x, y: o.y + 8, vx: rand(-0.5, 0.5), vy: rand(0.5, 1.5), size: 2.5, color: "#ffb347", life: 0.5, g: 0 });
+          if (o.y <= o.apex) { o.type = "burst"; o.life = 800; o.rad = 8; o.col = pick(["#ff6b6b", "#7CFFB2", "#9ad1ff", "#ffe66d"]); sparkles(o.x, o.y, o.col, 20); }
+        } else if (o.type === "burst") {
+          o.life -= dtMs; o.rad = 8 + 50 * (1 - o.life / 800);
+          if (o.life <= 0) o.dead = true;
+        }
+        if (playing && !o.dead && hitTest(o, now)) {
+          if (o.type === "carrot") {
+            o.dead = true; turbo.meter = Math.min(1, turbo.meter + CONFIG.carrotGain);
+            addText("🥕 Turbo!", o.x, o.y - 30, "#ffa94d", 22); sparkles(o.x, o.y, "#ffa94d", 10); sfx("carrot");
+          } else if (now > game.invulnUntil && !turbo.active) {
+            hitObstacle(now);
+          }
+        }
+      }
+      obstacles = obstacles.filter(o => !o.dead && o.x > -200);
+
+      // --- Regali in caduta ---
+      for (const g of gifts) {
+        g.vy += CONFIG.gravity * f; g.y += g.vy * f; g.rot += 0.08 * f;
+        for (const h of houses) {
+          if (h.done) continue;
+          if (g.vy > 0 && g.y >= h.chTop - 4 && g.y <= h.chTop + 30 && Math.abs(g.x - (h.x + h.cx)) <= 30) {
+            deliver(h, g); g.dead = true; break;
+          }
+        }
+        if (!g.dead && g.y > GROUND - 6) { g.dead = true; sparkles(g.x, GROUND - 6, "#fff", 6); }
+      }
+      gifts = gifts.filter(g => !g.dead);
+
+      // --- Particelle, testi, neve ---
+      for (const p of particles) {
+        p.vy += p.g * f; p.x += (p.vx - worldSpeed * 0.2) * f; p.y += p.vy * f; p.life -= dtMs / 700;
+      }
+      particles = particles.filter(p => p.life > 0);
+      for (const tx of texts) { tx.y -= 0.7 * f; tx.life -= dtMs / 1400; }
+      texts = texts.filter(tx => tx.life > 0);
+      for (const s of snow) {
+        s.y += s.s * f; s.x -= worldSpeed * 0.5 * f;
+        if (s.y > H) { s.y = -5; s.x = Math.random() * W; }
+        if (s.x < -5) s.x = W + 5;
+      }
+      game.shake *= Math.pow(0.88, f);
+      game.flash = Math.max(0, game.flash - dtMs / 400);
+    }
+
+    // ============ RENDERING: SFONDO ============
+    function drawSky(t, now) {
+      const g = ctx.createLinearGradient(0, 0, 0, GROUND);
+      g.addColorStop(0, mix("#050d24", "#3b5fa8", t));
+      g.addColorStop(1, mix("#1d3b6b", "#ffb27a", t));
+      ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+
+      const sa = clamp(1 - t * 1.3, 0, 1);
+      if (sa > 0) {
+        ctx.fillStyle = "#fff";
+        for (const s of stars) {
+          ctx.globalAlpha = sa * (0.4 + 0.6 * Math.abs(Math.sin(now * 0.002 + s.p)));
+          ctx.fillRect(s.x, s.y, 2, 2);
+        }
+        ctx.globalAlpha = 1;
+      }
+      // Luna che tramonta
+      ctx.globalAlpha = clamp(1 - t * 0.9, 0, 1);
+      ctx.shadowColor = "#fdf6d8"; ctx.shadowBlur = 40; ctx.fillStyle = "#fdf6d8";
+      ctx.beginPath(); ctx.arc(780 - t * 120, 90 + t * 70, 34, 0, Math.PI * 2); ctx.fill();
+      ctx.shadowBlur = 0; ctx.globalAlpha = 1;
+      // Sole che sorge
+      if (t > 0.65) {
+        const s = (t - 0.65) / 0.35, sy = GROUND - 20 - s * 90;
+        const rg = ctx.createRadialGradient(250, sy, 10, 250, sy, 160);
+        rg.addColorStop(0, "rgba(255,230,150,0.95)"); rg.addColorStop(1, "rgba(255,180,100,0)");
+        ctx.fillStyle = rg; ctx.fillRect(0, 0, W, H);
+        ctx.fillStyle = "#fff1b0"; ctx.beginPath(); ctx.arc(250, sy, 34, 0, Math.PI * 2); ctx.fill();
+      }
+    }
+
+    function drawParallax(t) {
+      // Montagne
+      const off = scroll * 0.1;
+      ctx.fillStyle = mix("#10204a", "#5a4a7a", t);
+      ctx.beginPath(); ctx.moveTo(0, GROUND);
+      for (let x = 0; x <= W; x += 16) {
+        const u = x + off;
+        ctx.lineTo(x, GROUND - 90 - Math.sin(u * 0.004) * 45 - Math.sin(u * 0.011) * 20);
+      }
+      ctx.lineTo(W, GROUND); ctx.closePath(); ctx.fill();
+
+      // Paese lontano
+      const sc = scroll * 0.3, cell = 38, first = Math.floor(sc / cell);
+      ctx.fillStyle = mix("#0b1735", "#3a3560", t);
+      for (let i = first; i < first + W / cell + 2; i++) {
+        const x = i * cell - sc, h = 24 + hash(i) * 46;
+        ctx.fillRect(x, GROUND - h, 34, h + 10);
+        if (hash(i + 7) > 0.5) { ctx.beginPath(); ctx.moveTo(x - 3, GROUND - h); ctx.lineTo(x + 17, GROUND - h - 16); ctx.lineTo(x + 37, GROUND - h); ctx.fill(); }
+      }
+      ctx.fillStyle = "#ffd166";
+      ctx.globalAlpha = clamp(1 - t, 0.15, 1) * 0.8;
+      for (let i = first; i < first + W / cell + 2; i++) {
+        if (hash(i + 99) > 0.5) ctx.fillRect(i * cell - sc + 12, GROUND - 14 - hash(i) * 20, 6, 8);
+      }
+      ctx.globalAlpha = 1;
+    }
+
+    function drawGround() {
+      ctx.fillStyle = "#e8f1ff";
+      ctx.beginPath(); ctx.moveTo(0, H);
+      for (let x = 0; x <= W; x += 10) ctx.lineTo(x, GROUND + 6 + Math.sin((x + scroll) / 70) * 5);
+      ctx.lineTo(W, H); ctx.closePath(); ctx.fill();
+    }
+
+    // ============ RENDERING: OGGETTI ============
+    function drawHouse(h, now) {
+      ctx.save();
+      ctx.fillStyle = h.color; ctx.fillRect(h.x, h.wallTop, h.w, GROUND - h.wallTop + 10);
+      ctx.fillStyle = "#2b2d42";
+      ctx.beginPath(); ctx.moveTo(h.x - 8, h.wallTop); ctx.lineTo(h.x + h.w / 2, h.peak); ctx.lineTo(h.x + h.w + 8, h.wallTop); ctx.closePath(); ctx.fill();
+      ctx.strokeStyle = "#f1f6ff"; ctx.lineWidth = 7; ctx.lineCap = "round"; ctx.lineJoin = "round";
+      ctx.beginPath(); ctx.moveTo(h.x - 8, h.wallTop); ctx.lineTo(h.x + h.w / 2, h.peak); ctx.lineTo(h.x + h.w + 8, h.wallTop); ctx.stroke();
+      // Camino
+      const cx = h.x + h.cx;
+      ctx.fillStyle = "#8c3b2a"; ctx.fillRect(cx - 17, h.chTop, 34, 50);
+      ctx.fillStyle = "#f1f6ff"; ctx.fillRect(cx - 21, h.chTop - 5, 42, 9);
+      // Finestre e porta
+      ctx.fillStyle = "#ffd166"; ctx.shadowColor = "#ffd166"; ctx.shadowBlur = 14;
+      ctx.fillRect(h.x + h.w * 0.15, h.wallTop + 16, 26, 28);
+      ctx.fillRect(h.x + h.w * 0.85 - 26, h.wallTop + 16, 26, 28);
+      ctx.shadowBlur = 0;
+      ctx.fillStyle = "#3b2416"; ctx.fillRect(h.x + h.w / 2 - 14, GROUND - 42, 28, 48);
+
+      // Elfo sul tetto
+      if (h.elf && !h.elf.taken) {
+        ctx.font = "30px serif"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+        ctx.fillText("🧝", h.x + h.elf.ox, h.elf.oy + Math.sin(now * 0.008 + h.x) * 4);
+      }
+      // Fumetto del desiderio
+      const bx = cx, by = h.chTop - 36 - (h.done ? Math.min(h.doneT, 600) * 0.04 : 0);
+      ctx.globalAlpha = h.done ? Math.max(0, 1 - h.doneT / 1500) : 1;
+      ctx.fillStyle = "#fff"; ctx.beginPath(); ctx.arc(bx, by, 22, 0, Math.PI * 2); ctx.fill();
+      ctx.beginPath(); ctx.moveTo(bx - 6, by + 19); ctx.lineTo(bx, by + 30); ctx.lineTo(bx + 6, by + 19); ctx.fill();
+      ctx.font = "24px serif"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+      ctx.fillText(h.done ? (h.ok ? "✅" : "😕") : h.wish, bx, by + 1);
+      ctx.globalAlpha = 1;
+      // Indicatore "ora!"
+      if (game.state === "playing" && predictHit(h)) {
+        ctx.strokeStyle = "#7CFFB2"; ctx.lineWidth = 4;
+        ctx.globalAlpha = 0.6 + 0.4 * Math.sin(now * 0.02);
+        ctx.beginPath(); ctx.arc(bx, by, 28, 0, Math.PI * 2); ctx.stroke();
+        ctx.fillStyle = "#7CFFB2"; ctx.font = "bold 22px system-ui"; ctx.fillText("▼", bx, h.chTop - 4);
+        ctx.globalAlpha = 1;
+      }
+      ctx.restore();
+    }
+
+    function drawObstacle(o, now) {
+      ctx.save();
+      ctx.textAlign = "center"; ctx.textBaseline = "middle";
+      switch (o.type) {
+        case "tower": {
+          const top = GROUND - o.h;
+          ctx.fillStyle = "#6b5b73"; ctx.fillRect(o.x, top + 50, o.w, o.h - 40);
+          ctx.fillStyle = "#2b2d42"; ctx.beginPath(); ctx.moveTo(o.x - 4, top + 50); ctx.lineTo(o.x + o.w / 2, top); ctx.lineTo(o.x + o.w + 4, top + 50); ctx.closePath(); ctx.fill();
+          ctx.fillStyle = "#f1f6ff"; ctx.beginPath(); ctx.moveTo(o.x + o.w / 2 - 8, top + 14); ctx.lineTo(o.x + o.w / 2, top); ctx.lineTo(o.x + o.w / 2 + 8, top + 14); ctx.fill();
+          ctx.fillStyle = "#fdf6d8"; ctx.beginPath(); ctx.arc(o.x + o.w / 2, top + 78, 13, 0, Math.PI * 2); ctx.fill();
+          ctx.strokeStyle = "#333"; ctx.lineWidth = 2; line(o.x + o.w / 2, top + 78, o.x + o.w / 2, top + 69); line(o.x + o.w / 2, top + 78, o.x + o.w / 2 + 6, top + 80);
+          break;
+        }
+        case "cloud": {
+          ctx.fillStyle = "#3a3f58";
+          for (const [dx, dy, r] of [[-26, 6, 24], [0, -6, 32], [26, 6, 24], [0, 12, 26]]) { ctx.beginPath(); ctx.arc(o.x + dx, o.y + dy, r, 0, Math.PI * 2); ctx.fill(); }
+          if (Math.sin(now * 0.01 + o.ph * 5) > 0.7) {
+            ctx.strokeStyle = "#ffe66d"; ctx.lineWidth = 4;
+            ctx.beginPath(); ctx.moveTo(o.x, o.y + 22); ctx.lineTo(o.x - 8, o.y + 40); ctx.lineTo(o.x + 4, o.y + 40); ctx.lineTo(o.x - 6, o.y + 60); ctx.stroke();
+          }
+          break;
+        }
+        case "bird": ctx.font = "30px serif"; ctx.fillText("🐦", o.x, o.y); break;
+        case "carrot":
+          ctx.shadowColor = "#ffa94d"; ctx.shadowBlur = 16; ctx.font = "34px serif"; ctx.fillText("🥕", o.x, o.y); break;
+        case "rocket":
+          ctx.fillStyle = "#ffe66d"; ctx.beginPath(); ctx.arc(o.x, o.y, 6, 0, Math.PI * 2); ctx.fill(); break;
+        case "burst": {
+          ctx.strokeStyle = o.col; ctx.lineWidth = 3; ctx.globalAlpha = clamp(o.life / 800, 0, 1);
+          for (let i = 0; i < 10; i++) {
+            const a = i * Math.PI / 5;
+            line(o.x + Math.cos(a) * o.rad * 0.5, o.y + Math.sin(a) * o.rad * 0.5, o.x + Math.cos(a) * o.rad, o.y + Math.sin(a) * o.rad);
+          }
+          break;
+        }
+      }
+      ctx.restore();
+    }
+
+	function drawSleigh(now) {
+	  const blink = now < game.invulnUntil && !turbo.active && Math.floor(now / 90) % 2;
+	  ctx.save();
+	  ctx.translate(sleigh.x, sleigh.y);
+	  ctx.rotate(clamp(sleigh.vy * 0.05, -0.35, 0.35));
+	  ctx.globalAlpha = blink ? 0.35 : 1;
+	  ctx.textAlign = "center"; ctx.textBaseline = "middle";
+	  if (turbo.active) { ctx.shadowColor = "#ffe66d"; ctx.shadowBlur = 25; }
+	  // Redini e renne
+	  ctx.strokeStyle = "#c9a227"; ctx.lineWidth = 2;
+	  line(18, 6, 130, 6);
+	  for (const dx of [88, 130]) {
+		ctx.save();
+		ctx.translate(dx, Math.sin(now * 0.014 + dx) * 4);
+		ctx.scale(-1, 1);
+		ctx.font = "40px serif";
+		ctx.fillText("🦌", 0, 0);
+		ctx.restore();                       // ✅ con le parentesi
+	  }
+	  ctx.font = "56px serif"; ctx.fillText("🛷", 0, 4);
+	  ctx.font = "30px serif"; ctx.fillText("🎅", -2, -24);
+	  ctx.restore();
+	}
+
+    function drawElves(now) {
+      if (!elves.length) return;
+      ctx.save();
+      ctx.strokeStyle = "#c9a227"; ctx.lineWidth = 2;
+      let px = sleigh.x - 32, py = sleigh.y + 10;
+      elves.forEach((e, i) => {
+        const p = elfPos(i);
+        line(px, py, p.x + 10, p.y - 8);
+        px = p.x - 10; py = p.y - 8;
+      });
+      ctx.textAlign = "center"; ctx.textBaseline = "middle";
+      elves.forEach((e, i) => {
+        const p = elfPos(i), sway = Math.sin(now * 0.008 + i) * 3;
+        ctx.font = "30px serif"; ctx.fillText("🧝", p.x, p.y + sway);
+        ctx.font = "16px serif"; ctx.fillText(e.gift || "⏳", p.x, p.y - 24 + sway);
+      });
+      ctx.restore();
+    }
+
+    function drawGifts() {
+      ctx.save(); ctx.textAlign = "center"; ctx.textBaseline = "middle"; ctx.font = "26px serif";
+      for (const g of gifts) { ctx.save(); ctx.translate(g.x, g.y); ctx.rotate(Math.sin(g.rot) * 0.4); ctx.fillText(g.emoji, 0, 0); ctx.restore(); }
+      ctx.restore();
+    }
+
+    function drawEffects() {
+      for (const p of particles) {
+        ctx.globalAlpha = clamp(p.life, 0, 1); ctx.fillStyle = p.color;
+        ctx.beginPath(); ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2); ctx.fill();
+      }
+      ctx.globalAlpha = 1;
+      ctx.save(); ctx.textAlign = "center"; ctx.textBaseline = "middle";
+      ctx.shadowColor = "rgba(0,0,0,0.8)"; ctx.shadowBlur = 6;
+      for (const t of texts) {
+        ctx.globalAlpha = clamp(t.life, 0, 1); ctx.font = `bold ${t.size}px system-ui`;
+        ctx.fillStyle = t.color; ctx.fillText(t.text, t.x, t.y);
+      }
+      ctx.restore();
+    }
+
+    // ============ RENDERING: HUD ============
+    function drawHUD(now) {
+      ctx.save();
+      ctx.shadowColor = "rgba(0,0,0,0.8)"; ctx.shadowBlur = 6; ctx.fillStyle = "#fff"; ctx.textBaseline = "top";
+
+      ctx.textAlign = "left"; ctx.font = "bold 28px system-ui";
+      ctx.fillText(`🎁 ${game.score}`, 20, 14);
+      ctx.font = "bold 18px system-ui"; ctx.fillStyle = "#ffe66d";
+      ctx.fillText(`Moltiplicatore x${1 + elves.length}`, 22, 50);
+
+      ctx.textAlign = "center"; ctx.font = "bold 30px system-ui";
+      ctx.fillStyle = game.state === "playing" && game.timeLeft <= 10 ? "#ff6b6b" : "#fff";
+      ctx.fillText(`⏱️ ${Math.ceil(game.timeLeft)}`, W / 2, 12);
+
+      ctx.textAlign = "right"; ctx.font = "bold 20px system-ui"; ctx.fillStyle = "#fff";
+      ctx.fillText(`🏆 ${game.best}`, W - 20, 16);
+      ctx.restore();
+
+      // Slot dei regali
+      ctx.save();
+      ctx.textAlign = "center"; ctx.textBaseline = "middle";
+      [sleigh.slot, ...elves].forEach((s, i) => {
+        const x = 40 + i * 54, y = H - 40;
+        ctx.fillStyle = "rgba(0,0,0,0.45)"; ctx.fillRect(x - 24, y - 24, 48, 48);
+        ctx.strokeStyle = s.gift ? "rgba(255,255,255,0.6)" : "rgba(255,255,255,0.2)"; ctx.strokeRect(x - 24, y - 24, 48, 48);
+        ctx.font = "26px serif"; ctx.globalAlpha = s.gift ? 1 : 0.4;
+        ctx.fillText(s.gift || "⏳", x, y);
+        ctx.globalAlpha = 1; ctx.font = "12px serif"; ctx.fillText(i ? "🧝" : "🛷", x - 16, y - 18);
+      });
+      // Barra turbo
+      const bx = W / 2 - 80, by = H - 30;
+      ctx.font = "20px serif"; ctx.fillText("🥕", bx - 18, by + 5);
+      ctx.fillStyle = "rgba(255,255,255,0.2)"; ctx.fillRect(bx, by, 160, 12);
+      ctx.fillStyle = turbo.active ? "#ffe66d" : "#ffa94d"; ctx.fillRect(bx, by, 160 * clamp(turbo.meter, 0, 1), 12);
+      ctx.restore();
+
+      // Stato controllo
+      ctx.save();
+      ctx.textAlign = "center"; ctx.font = "bold 18px system-ui"; ctx.shadowColor = "rgba(0,0,0,0.8)"; ctx.shadowBlur = 6;
+      const label = { two: "✋✋ Redini", one: "☝️ Una mano", key: "⌨️ Tastiera" }[inp.activeMode];
+      if (!label) { ctx.fillStyle = "#ffd6a5"; ctx.fillText("👋 Mostra le mani alla webcam", W / 2, 90); }
+      else { ctx.fillStyle = "rgba(255,255,255,0.7)"; ctx.fillText(label, W / 2, 62); }
+      ctx.restore();
+    }
+
+    function drawThumbnail() {
+      const tw = 192, th = 108, tx = W - tw - 12, ty = H - th - 12;
+      ctx.save();
+      ctx.globalAlpha = 0.8;
+      ctx.translate(tx + tw, ty); ctx.scale(-1, 1); ctx.drawImage(video, 0, 0, tw, th);
+      ctx.restore();
+      ctx.fillStyle = "#7CFFB2";
+      for (const lm of lastLandmarks) for (const p of lm) ctx.fillRect(tx + (1 - p.x) * tw - 1.5, ty + p.y * th - 1.5, 3, 3);
+      ctx.strokeStyle = "rgba(255,255,255,0.6)"; ctx.lineWidth = 2; ctx.strokeRect(tx, ty, tw, th);
+    }
+
+    function drawPanel(lines, top) {
+      const pw = 640, lh = 40, ph = 40 + lines.length * lh, px = (W - pw) / 2;
+      ctx.save();
+      ctx.fillStyle = "rgba(2, 6, 15, 0.78)"; ctx.fillRect(px, top, pw, ph);
+      ctx.strokeStyle = "rgba(255,255,255,0.3)"; ctx.strokeRect(px, top, pw, ph);
+      ctx.textAlign = "center"; ctx.textBaseline = "middle";
+      lines.forEach((l, i) => {
+        ctx.font = l.font || "22px system-ui"; ctx.fillStyle = l.color || "#fff";
+        ctx.fillText(l.text, W / 2, top + 40 + i * lh);
+      });
+      ctx.restore();
+    }
+
+    function render(now) {
+      const t = progress();
+      ctx.save();
+      if (game.shake > 0.5) ctx.translate((Math.random() - 0.5) * game.shake, (Math.random() - 0.5) * game.shake);
+      drawSky(t, now);
+      drawParallax(t);
+      for (const h of houses) drawHouse(h, now);
+      drawGround();
+      for (const o of obstacles) drawObstacle(o, now);
+      drawGifts();
+      drawElves(now);
+      drawSleigh(now);
+      drawEffects();
+      // Neve in primo piano
+      ctx.fillStyle = "rgba(255,255,255,0.8)";
+      for (const s of snow) { ctx.beginPath(); ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2); ctx.fill(); }
+      ctx.restore();
+
+      drawHUD(now);
+      drawThumbnail();
+      if (game.flash > 0) { ctx.fillStyle = `rgba(255,40,40,${game.flash})`; ctx.fillRect(0, 0, W, H); }
+
+      const blink = Math.sin(now * 0.006) > -0.3;
+      if (game.state === "menu") {
+        drawPanel([
+          { text: "🛷 La Notte delle Consegne 🎄", font: "bold 34px system-ui" },
+          { text: "✋✋ Inclina le mani per sterzare, allargale per accelerare" },
+          { text: "🧝 Raccogli gli elfi  ·  🥕 Turbo con la frustata", color: "#ffd6a5" },
+          { text: blink ? "✊ Chiudi il pugno per partire" : "", color: "#7CFFB2", font: "bold 24px system-ui" }
+        ], 70);
+      } else if (game.state === "over") {
+        drawPanel([
+          { text: "🌅 È l'alba! Consegne finite", font: "bold 32px system-ui" },
+          { text: `Punteggio: ${game.score}`, font: "bold 28px system-ui", color: "#ffe66d" },
+          { text: game.newRecord ? "🏆 Nuovo record!" : `Record: ${game.best}`, color: game.newRecord ? "#7CFFB2" : "#fff" },
+          { text: `🎁 Consegne: ${game.delivered}  ·  😕 Sbagliate: ${game.wrong}  ·  🧝 Elfi max: ${game.maxElves}  ·  Bonus: +${game.bonus}`, font: "18px system-ui" },
+          { text: now > game.canStartAt && blink ? "✊ Pugno per rigiocare" : "", color: "#7CFFB2", font: "bold 22px system-ui" }
+        ], 60);
+      }
+    }
+
+    // ============ LOOP PRINCIPALE ============
+    function loop(now) {
+      const dtMs = Math.min(now - lastTime, 50);
+      lastTime = now;
+      processHands(now);
+      update(dtMs, dtMs / 16.67, now);
+      render(now);
+      requestAnimationFrame(loop);
+    }
+
+    // ============ AVVIO ============
+    startBtn.addEventListener("click", async () => {
+      startBtn.disabled = true;
+      try {
+        initAudio();
+        statusEl.textContent = "⏳ Caricamento del modello...";
+        const vision = await FilesetResolver.forVisionTasks(
+          "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@latest/wasm"
+        );
+        handLandmarker = await HandLandmarker.createFromOptions(vision, {
+          baseOptions: {
+            modelAssetPath:
+              "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
+            delegate: "GPU"
+          },
+          runningMode: "VIDEO",
+          numHands: 2
+        });
+        statusEl.textContent = "📷 Accesso alla webcam...";
+        video.srcObject = await navigator.mediaDevices.getUserMedia({
+          video: { width: 960, height: 540, facingMode: "user" }
+        });
+        await video.play();
+        overlay.style.display = "none";
+        lastTime = performance.now();
+        requestAnimationFrame(loop);
+      } catch (err) {
+        console.error(err);
+        statusEl.textContent = "❌ Errore: " + err.message;
+        startBtn.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>
